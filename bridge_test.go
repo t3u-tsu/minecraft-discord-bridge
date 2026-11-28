@@ -487,6 +487,144 @@ func writeResponseFragments(conn net.Conn, id int32, payload string) {
 	}
 }
 
+// End-to-end flow over the real management socket with a stubbed Mojang API
+// and a fake RCON server: token issuance, whitelist add/remove/list, and the
+// JSON/legacy protocol switch on one connection.
+func TestEndToEndThroughSocket(t *testing.T) {
+	var commands []string
+	srv := fakeRCONServer(t, func(cmd string) string {
+		if cmd != rconEndOfResponseProbe {
+			commands = append(commands, cmd)
+		}
+		switch {
+		case cmd == "whitelist list":
+			return "There are 2 whitelisted players: Notch, .Bedrock 12"
+		case cmd == "whitelist reload":
+			return "Whitelist reloaded"
+		default:
+			return "Added"
+		}
+	})
+
+	oldResolve := resolveUUID
+	resolveUUID = func(string) (string, error) { return "069a79f444e94726a5befca90e38aaf5", nil }
+	t.Cleanup(func() { resolveUUID = oldResolve })
+
+	whitelistPath := filepath.Join(t.TempDir(), "whitelist.json")
+	entries := `[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch"},{"uuid":"g","name":".Bedrock 12"}]`
+	if err := os.WriteFile(whitelistPath, []byte(entries), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &Config{Servers: map[string]MCServerConfig{
+		"srv": {
+			Network:       srv.Network,
+			Address:       srv.Address,
+			Password:      srv.Password,
+			BedrockPrefix: ".",
+			WhitelistPath: whitelistPath,
+		},
+	}}
+	db := testDB(t)
+	sockPath := filepath.Join(t.TempDir(), "bridge.sock")
+	go StartSocketServer(sockPath, db, cfg)
+
+	var conn net.Conn
+	for i := 0; i < 50; i++ {
+		var err error
+		conn, err = net.Dial("unix", sockPath)
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if conn == nil {
+		t.Fatal("socket server did not come up")
+	}
+	defer conn.Close()
+
+	jsonOp := func(line string) map[string]any {
+		t.Helper()
+		if _, err := conn.Write([]byte(line + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 65536)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(buf[:n], &resp); err != nil {
+			t.Fatalf("malformed response %q: %v", buf[:n], err)
+		}
+		return resp
+	}
+
+	resp := jsonOp(`{"v":1,"op":"invite.create","server":"srv","name":"team","max_uses":1}`)
+	if resp["ok"] != true {
+		t.Fatalf("invite.create resp = %v", resp)
+	}
+	data, _ := resp["data"].(map[string]any)
+	token, _ := data["token"].(string)
+
+	// Consume the token as /bridge-link would, then verify it cannot be reused.
+	if _, err := db.LinkGuild("guild-1", token, "role-1", "chan-1", true); err != nil {
+		t.Fatalf("LinkGuild: %v", err)
+	}
+	if _, err := db.LinkGuild("guild-2", token, "role-1", "", true); err == nil || err.Error() != "token has no uses left" {
+		t.Errorf("reused single-use token err = %v", err)
+	}
+
+	resp = jsonOp(`{"v":1,"op":"whitelist.add","server":"srv","username":"Notch"}`)
+	if resp["ok"] != true || resp["result"] != "Added" {
+		t.Fatalf("whitelist.add resp = %v", resp)
+	}
+	resp = jsonOp(`{"v":1,"op":"whitelist.add","server":"srv","username":"Bedrock 12","bedrock":true}`)
+	if resp["ok"] != true {
+		t.Fatalf("bedrock whitelist.add resp = %v", resp)
+	}
+	resp = jsonOp(`{"v":1,"op":"whitelist.list","server":"srv"}`)
+	if resp["ok"] != true || !strings.Contains(resp["result"].(string), ".Bedrock 12") {
+		t.Fatalf("whitelist.list resp = %v", resp)
+	}
+
+	// Removal must edit the file and reload the server.
+	resp = jsonOp(`{"v":1,"op":"whitelist.remove","server":"srv","username":"Notch"}`)
+	if resp["ok"] != true {
+		t.Fatalf("whitelist.remove resp = %v", resp)
+	}
+	fileData, err := os.ReadFile(whitelistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(fileData), "Notch") || !strings.Contains(string(fileData), ".Bedrock 12") {
+		t.Errorf("whitelist file after removal: %s", fileData)
+	}
+
+	wantCommands := []string{
+		"whitelist add 069a79f4-44e9-4726-a5be-fca90e38aaf5",
+		"whitelist add .Bedrock 12",
+		"whitelist list",
+		"whitelist reload",
+	}
+	if fmt.Sprint(commands) != fmt.Sprint(wantCommands) {
+		t.Errorf("RCON commands sent = %q, want %q", commands, wantCommands)
+	}
+
+	// Legacy text still works on the same connection.
+	if _, err := conn.Write([]byte("status\n")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 65536)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(buf[:n]), "Bridge is running") {
+		t.Errorf("legacy status line = %q", buf[:n])
+	}
+}
+
 func TestConfigValidate(t *testing.T) {
 	cfg := &Config{Servers: map[string]MCServerConfig{
 		"a": {Network: "tcp", Address: "x"},
