@@ -7,10 +7,15 @@ path = "./bridge.db"
 
 [bridge]
 socket_path = "/tmp/bridge.sock"
+# Extra UIDs allowed on the management socket, in addition to the process UID
+# and root. Optional.
+# socket_allowed_uids = [1000]
 
 [servers.my-server]
 network = "tcp" # or "unix"
 address = "127.0.0.1:25575" # or "/run/minecraft/my-server.rcon"
 password = "your_rcon_password"
-# Path to whitelist.json for reliable removal (especially for Bedrock/Offline players)
+# Path to whitelist.json for reliable removal (especially for Bedrock/offline players)
 whitelist_path = "/srv/minecraft/my-server/whitelist.json"
+# Prefix that Geyser/Floodgate prepends to Bedrock player names (default: ".")
+# bedrock_prefix = "."

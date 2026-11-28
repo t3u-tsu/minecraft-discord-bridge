@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 )
@@ -17,17 +19,22 @@ type Config struct {
 	} `toml:"database"`
 
 	Bridge struct {
-		SocketPath string `toml:"socket_path"`
+		SocketPath        string   `toml:"socket_path"`
+		SocketAllowedUIDs []uint32 `toml:"socket_allowed_uids"`
 	} `toml:"bridge"`
 
 	Servers map[string]MCServerConfig `toml:"servers"`
 }
 
 type MCServerConfig struct {
-	Network  string `toml:"network"`  // "tcp" or "unix"
-	Address  string `toml:"address"`  // "127.0.0.1:25575" or "/run/minecraft/my-server.rcon"
+	Network       string `toml:"network"` // "tcp" or "unix"
+	Address       string `toml:"address"` // "127.0.0.1:25575" or "/run/minecraft/my-server.rcon"
 	WhitelistPath string `toml:"whitelist_path"`
-	Password string `toml:"password"`
+	Password      string `toml:"password"`
+
+	// Prefix that Geyser/Floodgate prepends to Bedrock player names in the
+	// whitelist (usually ".").
+	BedrockPrefix string `toml:"bedrock_prefix"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -49,12 +56,44 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	for name, srv := range config.Servers {
-		envKey := "RCON_PASS_" + name
-		if envPass := os.Getenv(envKey); envPass != "" {
+		if envPass := os.Getenv("RCON_PASS_" + name); envPass != "" {
 			srv.Password = envPass
 			config.Servers[name] = srv
 		}
 	}
 
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
 	return &config, nil
+}
+
+func (c *Config) validate() error {
+	for name, srv := range c.Servers {
+		switch srv.Network {
+		case "tcp", "unix":
+		default:
+			return &configError{server: name, msg: fmt.Sprintf("network must be %q or %q, got %q", "tcp", "unix", srv.Network)}
+		}
+		if srv.Address == "" {
+			return &configError{server: name, msg: "address is required"}
+		}
+		if srv.BedrockPrefix == "" {
+			srv.BedrockPrefix = "."
+			c.Servers[name] = srv
+		}
+		if strings.ContainsAny(srv.BedrockPrefix, " \t") {
+			return &configError{server: name, msg: "bedrock_prefix must not contain whitespace"}
+		}
+	}
+	return nil
+}
+
+type configError struct {
+	server string
+	msg    string
+}
+
+func (e *configError) Error() string {
+	return "server '" + e.server + "': " + e.msg
 }

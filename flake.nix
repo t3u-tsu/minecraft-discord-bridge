@@ -29,7 +29,7 @@
           pname = "minecraft-discord-bridge";
           version = "0.1.0";
           src = ./.;
-          vendorHash = "sha256-W1qCmaJkLVEfBlxvIvsGhui84HOUHcKi+boC0lvozOo=";
+          vendorHash = "sha256-xEr3iSRPN/aXjk2gO9d1D0sScqdLwU9WZcEFahts+co=";
 
           buildInputs = [ pkgs.sqlite ];
           env.CGO_ENABLED = 1;

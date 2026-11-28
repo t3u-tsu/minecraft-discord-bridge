@@ -3,7 +3,9 @@ package main
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -12,65 +14,92 @@ type Database struct {
 	db *sql.DB
 }
 
+const schema = `
+CREATE TABLE IF NOT EXISTS invitations (
+	token TEXT PRIMARY KEY,
+	target_mc_server TEXT NOT NULL,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+	max_uses INTEGER NOT NULL DEFAULT 0,
+	uses INTEGER NOT NULL DEFAULT 0,
+	expires_at TEXT
+);
+CREATE TABLE IF NOT EXISTS links (
+	guild_id TEXT PRIMARY KEY,
+	target_mc_server TEXT NOT NULL,
+	linked_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+	join_enabled INTEGER NOT NULL DEFAULT 1
+);
+`
+
+var migrations = []struct {
+	table  string
+	column string
+	ddl    string
+}{
+	{"invitations", "name", "ALTER TABLE invitations ADD COLUMN name TEXT DEFAULT ''"},
+	{"links", "management_role_id", "ALTER TABLE links ADD COLUMN management_role_id TEXT DEFAULT ''"},
+	{"links", "allowed_channel_id", "ALTER TABLE links ADD COLUMN allowed_channel_id TEXT DEFAULT ''"},
+	// max_uses defaults to 0 so pre-existing tokens keep their legacy
+	// unlimited semantics; new tokens always pass an explicit value.
+	{"invitations", "max_uses", "ALTER TABLE invitations ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 0"},
+	{"invitations", "uses", "ALTER TABLE invitations ADD COLUMN uses INTEGER NOT NULL DEFAULT 0"},
+	{"invitations", "expires_at", "ALTER TABLE invitations ADD COLUMN expires_at TEXT"},
+	{"links", "join_enabled", "ALTER TABLE links ADD COLUMN join_enabled INTEGER NOT NULL DEFAULT 1"},
+}
+
 func InitDB(path string) (*Database, error) {
 	db, err := sql.Open("sqlite3", path)
 	if err != nil {
 		return nil, err
 	}
 
-	// 初期テーブル作成
-	query := `
-	CREATE TABLE IF NOT EXISTS invitations (
-		token TEXT PRIMARY KEY,
-		target_mc_server TEXT NOT NULL,
-		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-	);
-	CREATE TABLE IF NOT EXISTS links (
-		guild_id TEXT PRIMARY KEY,
-		target_mc_server TEXT NOT NULL,
-		linked_at DATETIME DEFAULT CURRENT_TIMESTAMP
-	);
-	`
-	if _, err := db.Exec(query); err != nil {
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
 		return nil, err
 	}
 
-	// --- マイグレーションロジック ---
-	var count int
-	err = db.QueryRow("SELECT count(*) FROM pragma_table_info('invitations') WHERE name='name'").Scan(&count)
-	if err == nil && count == 0 {
-		log.Println("[DB] Migrating: Adding 'name' column to invitations table")
-		if _, err := db.Exec("ALTER TABLE invitations ADD COLUMN name TEXT DEFAULT ''"); err != nil {
-			log.Printf("[DB] Error adding column 'name': %v", err)
-		}
+	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, err
 	}
 
-	err = db.QueryRow("SELECT count(*) FROM pragma_table_info('links') WHERE name='management_role_id'").Scan(&count)
-	if err == nil && count == 0 {
-		log.Println("[DB] Migrating: Adding 'management_role_id' column to links table")
-		if _, err := db.Exec("ALTER TABLE links ADD COLUMN management_role_id TEXT DEFAULT ''"); err != nil {
-			log.Printf("[DB] Error adding column 'management_role_id': %v", err)
+	// Rows written before a migration may hold NULL where the app expects "".
+	for _, q := range []string{
+		"UPDATE invitations SET name = '' WHERE name IS NULL",
+		"UPDATE links SET management_role_id = '' WHERE management_role_id IS NULL",
+		"UPDATE links SET allowed_channel_id = '' WHERE allowed_channel_id IS NULL",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			log.Printf("[DB] Cleanup failed (%q): %v", q, err)
 		}
 	}
-
-	err = db.QueryRow("SELECT count(*) FROM pragma_table_info('links') WHERE name='allowed_channel_id'").Scan(&count)
-	if err == nil && count == 0 {
-		log.Println("[DB] Migrating: Adding 'allowed_channel_id' column to links table")
-		if _, err := db.Exec("ALTER TABLE links ADD COLUMN allowed_channel_id TEXT DEFAULT ''"); err != nil {
-			log.Printf("[DB] Error adding column 'allowed_channel_id': %v", err)
-		}
-	}
-
-	// --- 既存の NULL データを空文字列にクリーンアップ ---
-	_, _ = db.Exec("UPDATE invitations SET name = '' WHERE name IS NULL")
-	_, _ = db.Exec("UPDATE links SET management_role_id = '' WHERE management_role_id IS NULL")
-	_, _ = db.Exec("UPDATE links SET allowed_channel_id = '' WHERE allowed_channel_id IS NULL")
 
 	return &Database{db: db}, nil
 }
 
-func (d *Database) CreateInvitation(token, targetServer, name string) error {
-	_, err := d.db.Exec("INSERT INTO invitations (token, target_mc_server, name) VALUES (?, ?, ?)", token, targetServer, name)
+func migrate(db *sql.DB) error {
+	for _, m := range migrations {
+		// m.table and m.column are compile-time constants, not user input.
+		q := fmt.Sprintf("SELECT count(*) FROM pragma_table_info('%s') WHERE name = '%s'", m.table, m.column)
+		var count int
+		if err := db.QueryRow(q).Scan(&count); err != nil {
+			return err
+		}
+		if count > 0 {
+			continue
+		}
+		log.Printf("[DB] Migrating: adding column '%s' to %s", m.column, m.table)
+		if _, err := db.Exec(m.ddl); err != nil {
+			return fmt.Errorf("adding column '%s': %w", m.column, err)
+		}
+	}
+	return nil
+}
+
+func (d *Database) CreateInvitation(token, targetServer, name string, maxUses int, expiresAt string) error {
+	_, err := d.db.Exec(
+		"INSERT INTO invitations (token, target_mc_server, name, max_uses, uses, expires_at) VALUES (?, ?, ?, ?, 0, ?)",
+		token, targetServer, name, maxUses, expiresAt)
 	return err
 }
 
@@ -79,10 +108,13 @@ type Invitation struct {
 	TargetServer string
 	Name         string
 	CreatedAt    string
+	MaxUses      int
+	Uses         int
+	ExpiresAt    string
 }
 
 func (d *Database) ListInvitations() ([]Invitation, error) {
-	rows, err := d.db.Query("SELECT token, target_mc_server, name, created_at FROM invitations")
+	rows, err := d.db.Query("SELECT token, target_mc_server, name, created_at, max_uses, uses, COALESCE(expires_at, '') FROM invitations")
 	if err != nil {
 		return nil, err
 	}
@@ -91,12 +123,12 @@ func (d *Database) ListInvitations() ([]Invitation, error) {
 	var list []Invitation
 	for rows.Next() {
 		var i Invitation
-		if err := rows.Scan(&i.Token, &i.TargetServer, &i.Name, &i.CreatedAt); err != nil {
-			continue
+		if err := rows.Scan(&i.Token, &i.TargetServer, &i.Name, &i.CreatedAt, &i.MaxUses, &i.Uses, &i.ExpiresAt); err != nil {
+			return nil, err
 		}
 		list = append(list, i)
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 func (d *Database) RevokeInvitation(token string) error {
@@ -111,23 +143,58 @@ func (d *Database) RevokeInvitation(token string) error {
 	return nil
 }
 
-func (d *Database) LinkGuild(guildID, token, roleID, channelID string) (string, error) {
-	var targetServer string
-	err := d.db.QueryRow("SELECT target_mc_server FROM invitations WHERE token = ?", token).Scan(&targetServer)
+// LinkGuild consumes one use of the token and upserts the guild link, both in
+// one transaction so two concurrent links cannot exceed max_uses.
+func (d *Database) LinkGuild(guildID, token, roleID, channelID string, joinEnabled bool) (string, error) {
+	tx, err := d.db.Begin()
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return "", errors.New("invalid or expired token")
+		return "", err
+	}
+	defer tx.Rollback()
+
+	var targetServer, expiresAt string
+	var maxUses, uses int
+	err = tx.QueryRow(
+		"SELECT target_mc_server, COALESCE(expires_at, ''), max_uses, uses FROM invitations WHERE token = ?",
+		token).Scan(&targetServer, &expiresAt, &maxUses, &uses)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errors.New("invalid token")
+	}
+	if err != nil {
+		return "", err
+	}
+	if maxUses > 0 && uses >= maxUses {
+		return "", errors.New("token has no uses left")
+	}
+	if expiresAt != "" {
+		expiry, err := time.Parse(time.RFC3339, expiresAt)
+		if err != nil {
+			return "", fmt.Errorf("token has invalid expiry: %w", err)
 		}
+		if time.Now().UTC().After(expiry) {
+			return "", errors.New("token expired")
+		}
+	}
+
+	if _, err := tx.Exec("UPDATE invitations SET uses = uses + 1 WHERE token = ?", token); err != nil {
 		return "", err
 	}
 
-	_, err = d.db.Exec("INSERT OR REPLACE INTO links (guild_id, target_mc_server, management_role_id, allowed_channel_id) VALUES (?, ?, ?, ?)", guildID, targetServer, roleID, channelID)
+	// upsert (not INSERT OR REPLACE) keeps linked_at.
+	_, err = tx.Exec(`
+		INSERT INTO links (guild_id, target_mc_server, management_role_id, allowed_channel_id, join_enabled)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(guild_id) DO UPDATE SET
+			target_mc_server = excluded.target_mc_server,
+			management_role_id = excluded.management_role_id,
+			allowed_channel_id = excluded.allowed_channel_id,
+			join_enabled = excluded.join_enabled`,
+		guildID, targetServer, roleID, channelID, joinEnabled)
 	if err != nil {
 		return "", err
 	}
 
-	// 注: トークンは削除せず、永続的に残すように変更しました
-	return targetServer, nil
+	return targetServer, tx.Commit()
 }
 
 func (d *Database) UnlinkGuild(guildID string) error {
@@ -142,27 +209,32 @@ func (d *Database) UnlinkGuild(guildID string) error {
 	return nil
 }
 
-func (d *Database) GetLinkInfo(guildID string) (string, string, string, error) {
-	var targetServer, roleID, channelID string
-	err := d.db.QueryRow("SELECT target_mc_server, management_role_id, allowed_channel_id FROM links WHERE guild_id = ?", guildID).Scan(&targetServer, &roleID, &channelID)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return "", "", "", errors.New("this guild is not linked to any Minecraft server")
-		}
-		return "", "", "", err
-	}
-	return targetServer, roleID, channelID, nil
-}
-
 type LinkInfo struct {
 	GuildID      string
 	TargetServer string
 	RoleID       string
 	ChannelID    string
+	JoinEnabled  bool
+}
+
+func (d *Database) GetLinkInfo(guildID string) (LinkInfo, error) {
+	var link LinkInfo
+	var joinEnabled bool
+	err := d.db.QueryRow(
+		"SELECT guild_id, target_mc_server, management_role_id, allowed_channel_id, join_enabled FROM links WHERE guild_id = ?",
+		guildID).Scan(&link.GuildID, &link.TargetServer, &link.RoleID, &link.ChannelID, &joinEnabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return LinkInfo{}, errors.New("this guild is not linked to any Minecraft server")
+	}
+	if err != nil {
+		return LinkInfo{}, err
+	}
+	link.JoinEnabled = joinEnabled
+	return link, nil
 }
 
 func (d *Database) ListLinks() ([]LinkInfo, error) {
-	rows, err := d.db.Query("SELECT guild_id, target_mc_server, management_role_id, allowed_channel_id FROM links")
+	rows, err := d.db.Query("SELECT guild_id, target_mc_server, management_role_id, allowed_channel_id, join_enabled FROM links")
 	if err != nil {
 		return nil, err
 	}
@@ -171,12 +243,24 @@ func (d *Database) ListLinks() ([]LinkInfo, error) {
 	var list []LinkInfo
 	for rows.Next() {
 		var l LinkInfo
-		if err := rows.Scan(&l.GuildID, &l.TargetServer, &l.RoleID, &l.ChannelID); err != nil {
-			continue
+		if err := rows.Scan(&l.GuildID, &l.TargetServer, &l.RoleID, &l.ChannelID, &l.JoinEnabled); err != nil {
+			return nil, err
 		}
 		list = append(list, l)
 	}
-	return list, nil
+	return list, rows.Err()
+}
+
+func (d *Database) SetJoinEnabled(guildID string, enabled bool) error {
+	res, err := d.db.Exec("UPDATE links SET join_enabled = ? WHERE guild_id = ?", enabled, guildID)
+	if err != nil {
+		return err
+	}
+	count, _ := res.RowsAffected()
+	if count == 0 {
+		return errors.New("guild link not found")
+	}
+	return nil
 }
 
 func (d *Database) Close() {

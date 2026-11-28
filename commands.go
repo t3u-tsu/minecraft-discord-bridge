@@ -7,12 +7,9 @@ import (
 	"github.com/bwmarrin/discordgo"
 )
 
-var AdminGuildID string
-
 func RegisterCommands(s *discordgo.Session, guildID string) {
-	AdminGuildID = guildID
-	
-	// IDが取得できない場合はAPIから直接取得を試みる
+	// State.User is normally populated by the gateway; fall back to the API
+	// when a caller registers before the Ready event.
 	appID := ""
 	if s.State.User != nil {
 		appID = s.State.User.ID
@@ -29,7 +26,6 @@ func RegisterCommands(s *discordgo.Session, guildID string) {
 
 	log.Printf("[DISCORD] Registering commands for AppID: %s", appID)
 
-	// グローバルコマンド
 	globalCommands := []*discordgo.ApplicationCommand{
 		{
 			Name:        "help",
@@ -61,6 +57,12 @@ func RegisterCommands(s *discordgo.Session, guildID string) {
 					Description: "Restrict commands to this specific channel",
 					Required:    false,
 				},
+				{
+					Type:        discordgo.ApplicationCommandOptionBoolean,
+					Name:        "join",
+					Description: "Allow /join to grant the management role (default: yes)",
+					Required:    false,
+				},
 			},
 		},
 		{
@@ -75,8 +77,14 @@ func RegisterCommands(s *discordgo.Session, guildID string) {
 						{
 							Type:        discordgo.ApplicationCommandOptionString,
 							Name:        "username",
-							Description: "Minecraft username",
+							Description: "Minecraft username (or Xbox gamertag for Bedrock)",
 							Required:    true,
+						},
+						{
+							Type:        discordgo.ApplicationCommandOptionBoolean,
+							Name:        "bedrock",
+							Description: "The name is a Bedrock (Xbox) gamertag",
+							Required:    false,
 						},
 					},
 				},
@@ -88,7 +96,7 @@ func RegisterCommands(s *discordgo.Session, guildID string) {
 						{
 							Type:        discordgo.ApplicationCommandOptionString,
 							Name:        "username",
-							Description: "Minecraft username",
+							Description: "Minecraft username (or Xbox gamertag for Bedrock)",
 							Required:    true,
 						},
 					},
@@ -102,7 +110,6 @@ func RegisterCommands(s *discordgo.Session, guildID string) {
 		},
 	}
 
-	// 管理者用コマンド
 	adminCommands := []*discordgo.ApplicationCommand{
 		{
 			Name:        "token",
@@ -124,6 +131,18 @@ func RegisterCommands(s *discordgo.Session, guildID string) {
 							Name:        "name",
 							Description: "Name for this invitation",
 							Required:    true,
+						},
+						{
+							Type:        discordgo.ApplicationCommandOptionInteger,
+							Name:        "max_uses",
+							Description: "How many guilds may use the token (0 = unlimited; default 1)",
+							Required:    false,
+						},
+						{
+							Type:        discordgo.ApplicationCommandOptionInteger,
+							Name:        "ttl_days",
+							Description: "Days until the token expires (0 = never)",
+							Required:    false,
 						},
 					},
 				},
@@ -173,16 +192,12 @@ func RegisterCommands(s *discordgo.Session, guildID string) {
 		},
 	}
 
-	// グローバルコマンドを一括登録
-	_, err := s.ApplicationCommandBulkOverwrite(appID, "", globalCommands)
-	if err != nil {
+	if _, err := s.ApplicationCommandBulkOverwrite(appID, "", globalCommands); err != nil {
 		log.Printf("[DISCORD] Error overwriting global commands: %v", err)
 	}
 
-	// 管理者コマンドをギルドに登録
 	if guildID != "" {
-		_, err := s.ApplicationCommandBulkOverwrite(appID, guildID, adminCommands)
-		if err != nil {
+		if _, err := s.ApplicationCommandBulkOverwrite(appID, guildID, adminCommands); err != nil {
 			log.Printf("[DISCORD] Error overwriting admin commands: %v", err)
 		}
 	}
@@ -222,7 +237,7 @@ func handleHelp(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		Fields: []*discordgo.MessageEmbedField{
 			{
 				Name:  "For Users",
-				Value: "`/join`: Get the required role to manage the server.",
+				Value: "`/join`: Get the required role to manage the server (if the server allows it).",
 			},
 			{
 				Name:  "For Server Admins",
@@ -238,60 +253,43 @@ func handleHelp(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		},
 	}
 
-	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Embeds: []*discordgo.MessageEmbed{embed},
-		},
-	})
+	respondWithEmbed(s, i, embed)
 }
 
 func handleJoin(s *discordgo.Session, i *discordgo.InteractionCreate, db *Database) {
-	_, roleID, _, err := db.GetLinkInfo(i.GuildID)
-	if err != nil || roleID == "" {
+	link, err := db.GetLinkInfo(i.GuildID)
+	if err != nil || link.RoleID == "" {
 		respondWithError(s, i, "This server is not properly linked or no management role is configured.")
 		return
 	}
 
-	// 既にロールを持っているかチェック
-	hasRole := false
-	for _, r := range i.Member.Roles {
-		if r == roleID {
-			hasRole = true
-			break
-		}
-	}
-
-	if hasRole {
-		respondWithSuccess(s, i, fmt.Sprintf("ℹ️ You already have the <@&%s> role.", roleID))
+	if !link.JoinEnabled {
+		respondWithError(s, i, fmt.Sprintf("Joining is not open here. Ask an admin to grant you the <@&%s> role.", link.RoleID))
 		return
 	}
 
-	err = s.GuildMemberRoleAdd(i.GuildID, i.Member.User.ID, roleID)
-	if err != nil {
+	if memberHasRole(i, link.RoleID) {
+		respondWithSuccess(s, i, fmt.Sprintf("ℹ️ You already have the <@&%s> role.", link.RoleID))
+		return
+	}
+
+	if err := s.GuildMemberRoleAdd(i.GuildID, i.Member.User.ID, link.RoleID); err != nil {
 		respondWithError(s, i, fmt.Sprintf("Failed to assign role: %v", err))
 		return
 	}
 
-	respondWithSuccess(s, i, fmt.Sprintf("✅ Welcome! You have been granted the <@&%s> role.", roleID))
+	respondWithSuccess(s, i, fmt.Sprintf("✅ Welcome! You have been granted the <@&%s> role.", link.RoleID))
 }
 
 func handleLink(s *discordgo.Session, i *discordgo.InteractionCreate, db *Database) {
-	options := i.ApplicationCommandData().Options
-	var token, roleID, channelID string
+	// Role/channel options always carry the raw snowflake ID in Value, while
+	// the resolved objects depend on gateway cache state — read the raw IDs.
+	token := optionValue(i, "token")
+	roleID := optionValue(i, "role")
+	channelID := optionValue(i, "channel")
+	joinEnabled := optionBool(i, "join", true)
 
-	for _, opt := range options {
-		switch opt.Name {
-		case "token":
-			token = opt.StringValue()
-		case "role":
-			roleID = opt.RoleValue(s, i.GuildID).ID
-		case "channel":
-			channelID = opt.ChannelValue(s).ID
-		}
-	}
-
-	targetServer, err := db.LinkGuild(i.GuildID, token, roleID, channelID)
+	targetServer, err := db.LinkGuild(i.GuildID, token, roleID, channelID, joinEnabled)
 	if err != nil {
 		respondWithError(s, i, err.Error())
 		return
@@ -301,135 +299,205 @@ func handleLink(s *discordgo.Session, i *discordgo.InteractionCreate, db *Databa
 	if channelID != "" {
 		msg += fmt.Sprintf(" Commands are restricted to <#%s>.", channelID)
 	}
+	if !joinEnabled {
+		msg += " /join is disabled for this server."
+	}
 	respondWithSuccess(s, i, msg)
 }
 
 func handleWhitelist(s *discordgo.Session, i *discordgo.InteractionCreate, db *Database, cfg *Config) {
-	// 1. サーバーがリンクされているか確認
-	targetServer, roleID, allowedChannelID, err := db.GetLinkInfo(i.GuildID)
+	link, err := db.GetLinkInfo(i.GuildID)
 	if err != nil {
 		respondWithError(s, i, "This Discord server is not linked to any Minecraft server. Use `/bridge-link` first.")
 		return
 	}
 
-	// 2. チャンネル制限のチェック
-	if allowedChannelID != "" && i.ChannelID != allowedChannelID {
-		respondWithError(s, i, fmt.Sprintf("This command can only be used in <#%s>.", allowedChannelID))
+	if link.ChannelID != "" && i.ChannelID != link.ChannelID {
+		respondWithError(s, i, fmt.Sprintf("This command can only be used in <#%s>.", link.ChannelID))
 		return
 	}
 
-	// 3. 管理ロールを持っているかチェック
-	if roleID != "" {
-		hasRole := false
-		for _, r := range i.Member.Roles {
-			if r == roleID {
-				hasRole = true
-				break
-			}
-		}
-		if !hasRole {
-			respondWithError(s, i, fmt.Sprintf("You need the <@&%s> role to use this command. Use `/join` to get it.", roleID))
-			return
-		}
+	if link.RoleID != "" && !memberHasRole(i, link.RoleID) {
+		respondWithError(s, i, fmt.Sprintf("You need the <@&%s> role to use this command. Use `/join` to get it.", link.RoleID))
+		return
 	}
 
-	// 4. 共通ロジック (socketと同一) を呼び出すための文字列を生成
 	sub := i.ApplicationCommandData().Options[0]
-	cmdText := ""
-	if sub.Name == "list" {
-		cmdText = fmt.Sprintf("whitelist %s list", targetServer)
-	} else {
-		username := ""
-		if len(sub.Options) > 0 {
-			username = sub.Options[0].StringValue()
-		}
-		cmdText = fmt.Sprintf("whitelist %s %s %s", targetServer, sub.Name, username)
+	username := ""
+	if len(sub.Options) > 0 {
+		username = sub.Options[0].StringValue()
 	}
 
-	log.Printf("[DISCORD] Generated command text: '%s'", cmdText)
-	resp, err := ProcessCommand(cmdText, db, cfg)
+	var resp string
+	switch sub.Name {
+	case "list":
+		resp, err = WhitelistList(cfg, link.TargetServer)
+	case "add":
+		resp, err = WhitelistAdd(cfg, link.TargetServer, username, subOptionBool(sub, "bedrock", false))
+	case "remove":
+		resp, err = WhitelistRemove(cfg, link.TargetServer, username)
+	}
 	if err != nil {
 		respondWithError(s, i, err.Error())
-	} else {
-		respondWithSuccess(s, i, fmt.Sprintf("🎮 **Minecraft Response:**\n```\n%s\n```", resp))
+		return
 	}
+
+	respondWithSuccess(s, i, fmt.Sprintf("🎮 **Minecraft Response:**\n```\n%s\n```", resp))
 }
 
 func handleTokenCommands(s *discordgo.Session, i *discordgo.InteractionCreate, db *Database, cfg *Config) {
-	if i.GuildID != AdminGuildID {
+	if i.GuildID != cfg.Discord.AdminGuildID {
 		respondWithError(s, i, "This command can only be used in the admin server.")
 		return
 	}
 
 	sub := i.ApplicationCommandData().Options[0]
 	log.Printf("[DISCORD] Handling '/token %s' command", sub.Name)
-	cmdText := ""
+
 	switch sub.Name {
 	case "create":
-		var server, name string
-		for _, opt := range sub.Options {
-			if opt.Name == "server" {
-				server = opt.StringValue()
-			} else if opt.Name == "name" {
-				name = opt.StringValue()
-			}
+		maxUses := int(subOptionInt(sub, "max_uses", 1))
+		ttlDays := int(subOptionInt(sub, "ttl_days", 0))
+		token, err := InviteCreate(db, cfg, subOptionValue(sub, "server"), subOptionValue(sub, "name"), maxUses, ttlDays)
+		if err != nil {
+			respondWithError(s, i, err.Error())
+			return
 		}
-		cmdText = fmt.Sprintf("invite-create %s %s", server, name)
+		respondWithSuccess(s, i, "Token Created: "+token)
 	case "list":
-		cmdText = "invite-list"
+		list, err := db.ListInvitations()
+		if err != nil {
+			respondWithError(s, i, err.Error())
+			return
+		}
+		respondWithSuccess(s, i, formatInvitations(list))
 	case "revoke":
-		cmdText = fmt.Sprintf("invite-revoke %s", sub.Options[0].StringValue())
-	}
-
-	log.Printf("[DISCORD] Generated admin command text: '%s'", cmdText)
-	resp, err := ProcessCommand(cmdText, db, cfg)
-	if err != nil {
-		log.Printf("[DISCORD] Error processing token command: %v", err)
-		respondWithError(s, i, err.Error())
-	} else {
-		log.Printf("[DISCORD] Successfully processed token command")
-		respondWithSuccess(s, i, resp)
+		if err := db.RevokeInvitation(subOptionValue(sub, "token")); err != nil {
+			respondWithError(s, i, err.Error())
+			return
+		}
+		respondWithSuccess(s, i, "Token revoked.")
 	}
 }
 
 func handleLinksCommands(s *discordgo.Session, i *discordgo.InteractionCreate, db *Database, cfg *Config) {
-	if i.GuildID != AdminGuildID {
+	if i.GuildID != cfg.Discord.AdminGuildID {
 		respondWithError(s, i, "This command can only be used in the admin server.")
 		return
 	}
 
 	sub := i.ApplicationCommandData().Options[0]
-	cmdText := ""
+
 	switch sub.Name {
 	case "list":
-		cmdText = "links"
+		list, err := db.ListLinks()
+		if err != nil {
+			respondWithError(s, i, err.Error())
+			return
+		}
+		respondWithSuccess(s, i, formatLinks(list))
 	case "unlink":
-		cmdText = fmt.Sprintf("unlink %s", sub.Options[0].StringValue())
-	}
-
-	resp, err := ProcessCommand(cmdText, db, cfg)
-	if err != nil {
-		respondWithError(s, i, err.Error())
-	} else {
-		respondWithSuccess(s, i, resp)
+		if err := db.UnlinkGuild(subOptionValue(sub, "guild_id")); err != nil {
+			respondWithError(s, i, err.Error())
+			return
+		}
+		respondWithSuccess(s, i, "Guild unlinked.")
 	}
 }
 
+func memberHasRole(i *discordgo.InteractionCreate, roleID string) bool {
+	if i.Member == nil {
+		return false
+	}
+	for _, r := range i.Member.Roles {
+		if r == roleID {
+			return true
+		}
+	}
+	return false
+}
+
+func optionValue(i *discordgo.InteractionCreate, name string) string {
+	for _, opt := range i.ApplicationCommandData().Options {
+		if opt.Name == name {
+			return opt.StringValue()
+		}
+	}
+	return ""
+}
+
+func optionBool(i *discordgo.InteractionCreate, name string, fallback bool) bool {
+	for _, opt := range i.ApplicationCommandData().Options {
+		if opt.Name == name {
+			if opt.BoolValue() {
+				return true
+			}
+			return false
+		}
+	}
+	return fallback
+}
+
+func subOptionValue(sub *discordgo.ApplicationCommandInteractionDataOption, name string) string {
+	for _, opt := range sub.Options {
+		if opt.Name == name {
+			return opt.StringValue()
+		}
+	}
+	return ""
+}
+
+func subOptionBool(sub *discordgo.ApplicationCommandInteractionDataOption, name string, fallback bool) bool {
+	for _, opt := range sub.Options {
+		if opt.Name == name {
+			return opt.BoolValue()
+		}
+	}
+	return fallback
+}
+
+func subOptionInt(sub *discordgo.ApplicationCommandInteractionDataOption, name string, fallback int64) int64 {
+	for _, opt := range sub.Options {
+		if opt.Name == name {
+			return opt.IntValue()
+		}
+	}
+	return fallback
+}
+
 func respondWithError(s *discordgo.Session, i *discordgo.InteractionCreate, msg string) {
-	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
 			Content: fmt.Sprintf("❌ **Error:** %s", msg),
 			Flags:   discordgo.MessageFlagsEphemeral,
 		},
 	})
+	if err != nil {
+		log.Printf("[DISCORD] Error responding to interaction: %v", err)
+	}
 }
 
 func respondWithSuccess(s *discordgo.Session, i *discordgo.InteractionCreate, msg string) {
-	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
 			Content: msg,
 		},
 	})
+	if err != nil {
+		log.Printf("[DISCORD] Error responding to interaction: %v", err)
+	}
+}
+
+func respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, embed *discordgo.MessageEmbed) {
+	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Embeds: []*discordgo.MessageEmbed{embed},
+		},
+	})
+	if err != nil {
+		log.Printf("[DISCORD] Error responding to interaction: %v", err)
+	}
 }
