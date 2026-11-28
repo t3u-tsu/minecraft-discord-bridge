@@ -348,6 +348,11 @@ func handleSocketConnection(c net.Conn, db *Database, cfg *Config) {
 			writeLegacyLine(c, line, db, cfg)
 		}
 	}
+	// Scan also stops on oversized lines (>64KB) and I/O errors; log those
+	// so a dropped client is distinguishable from a clean close.
+	if err := scanner.Err(); err != nil {
+		log.Printf("[SOCKET] Connection ended with error: %v", err)
+	}
 }
 
 func processJSONLine(line string, db *Database, cfg *Config) SocketResponse {
