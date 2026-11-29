@@ -1,0 +1,187 @@
+package store
+
+import (
+	"database/sql"
+	"path/filepath"
+	"testing"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+func openRaw(path string) (*sql.DB, error) { return sql.Open("sqlite3", path) }
+
+func testStore(t *testing.T) *Store {
+	t.Helper()
+	st, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+// TestOpenMigratesLegacySchema simulates a database created by the first
+// release (no name/role/channel columns) and checks that Open migrates it
+// while keeping legacy tokens unlimited.
+func TestOpenMigratesLegacySchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	raw, err := openRaw(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySchema := `
+	CREATE TABLE invitations (token TEXT PRIMARY KEY, target_mc_server TEXT NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+	CREATE TABLE links (guild_id TEXT PRIMARY KEY, target_mc_server TEXT NOT NULL, linked_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+	`
+	if _, err := raw.Exec(legacySchema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("INSERT INTO invitations (token, target_mc_server) VALUES ('legacy-token', 'srv')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("INSERT INTO links (guild_id, target_mc_server) VALUES ('g1', 'srv')"); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open with legacy schema: %v", err)
+	}
+	defer st.Close()
+
+	invites, err := st.ListInvitations()
+	if err != nil || len(invites) != 1 {
+		t.Fatalf("ListInvitations after migration: %v %v", invites, err)
+	}
+	if invites[0].MaxUses != 0 {
+		t.Errorf("legacy token max_uses = %d, want 0 (unlimited)", invites[0].MaxUses)
+	}
+
+	link, err := st.GetLink("g1")
+	if err != nil || link.TargetServer != "srv" {
+		t.Errorf("GetLink after migration = %+v, %v", link, err)
+	}
+	if !link.JoinEnabled {
+		t.Error("legacy link should default to join_enabled=true")
+	}
+}
+
+func TestTokenUseLimits(t *testing.T) {
+	st := testStore(t)
+
+	if err := st.CreateInvitation("single", "srv", "A", 1, nil); err != nil {
+		t.Fatalf("CreateInvitation: %v", err)
+	}
+	if _, err := st.ConsumeAndLink("g1", "single", "r", "", true); err != nil {
+		t.Fatalf("first link: %v", err)
+	}
+	if _, err := st.ConsumeAndLink("g2", "single", "r", "", true); err == nil || err.Error() != "token has no uses left" {
+		t.Fatalf("second link err = %v", err)
+	}
+
+	if err := st.CreateInvitation("unlimited", "srv", "A", 0, nil); err != nil {
+		t.Fatalf("CreateInvitation: %v", err)
+	}
+	for _, guild := range []string{"g3", "g4"} {
+		if _, err := st.ConsumeAndLink(guild, "unlimited", "r", "", true); err != nil {
+			t.Fatalf("unlimited link %s: %v", guild, err)
+		}
+	}
+
+	if _, err := st.ConsumeAndLink("g5", "ffffffffffffffffffffffffffffffff", "r", "", true); err == nil || err.Error() != "invalid token" {
+		t.Errorf("unknown token err = %v", err)
+	}
+}
+
+func TestTokenExpiry(t *testing.T) {
+	st := testStore(t)
+
+	expired := time.Now().UTC().Add(-time.Hour)
+	if err := st.CreateInvitation("expired", "srv", "A", 0, &expired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConsumeAndLink("g1", "expired", "r", "", true); err == nil || err.Error() != "token expired" {
+		t.Errorf("expired link err = %v", err)
+	}
+
+	// An expired-but-unused token must still be listed with its expiry.
+	invites, err := st.ListInvitations()
+	if err != nil || len(invites) != 1 || invites[0].ExpiresAt == nil {
+		t.Fatalf("ListInvitations: %v %v", invites, err)
+	}
+	if invites[0].ExpiresAt.After(time.Now()) {
+		t.Errorf("expiry = %v, want past", invites[0].ExpiresAt)
+	}
+
+	future := time.Now().UTC().Add(24 * time.Hour)
+	if err := st.CreateInvitation("valid", "srv", "A", 0, &future); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConsumeAndLink("g2", "valid", "r", "", true); err != nil {
+		t.Errorf("unexpired link: %v", err)
+	}
+}
+
+func TestLinkUpsert(t *testing.T) {
+	st := testStore(t)
+
+	if err := st.CreateInvitation("tok", "srv", "A", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConsumeAndLink("g1", "tok", "r1", "c1", true); err != nil {
+		t.Fatal(err)
+	}
+	var linkedAt string
+	link, err := st.GetLink("g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = linkedAt
+
+	// Re-link with the same (unlimited) token updates settings without
+	// resetting the link row.
+	if _, err := st.ConsumeAndLink("g1", "tok", "r2", "", false); err != nil {
+		t.Fatal(err)
+	}
+	link, err = st.GetLink("g1")
+	if err != nil || link.RoleID != "r2" || link.ChannelID != "" || link.JoinEnabled {
+		t.Errorf("GetLink after re-link = %+v, %v", link, err)
+	}
+
+	links, err := st.ListLinks()
+	if err != nil || len(links) != 1 {
+		t.Errorf("ListLinks = %v, %v", links, err)
+	}
+
+	if err := st.SetJoinEnabled("g1", true); err != nil {
+		t.Fatalf("SetJoinEnabled: %v", err)
+	}
+	if link, _ = st.GetLink("g1"); !link.JoinEnabled {
+		t.Error("SetJoinEnabled(true) had no effect")
+	}
+	if err := st.SetJoinEnabled("missing", true); err == nil || err.Error() != "guild link not found" {
+		t.Errorf("SetJoinEnabled on missing guild err = %v", err)
+	}
+
+	if err := st.UnlinkGuild("g1"); err != nil {
+		t.Fatalf("UnlinkGuild: %v", err)
+	}
+	if err := st.UnlinkGuild("g1"); err == nil || err.Error() != "guild link not found" {
+		t.Errorf("double unlink err = %v", err)
+	}
+}
+
+func TestRevokeInvitation(t *testing.T) {
+	st := testStore(t)
+	if err := st.CreateInvitation("tok", "srv", "A", 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeInvitation("tok"); err != nil {
+		t.Fatalf("RevokeInvitation: %v", err)
+	}
+	if err := st.RevokeInvitation("tok"); err == nil || err.Error() != "invitation token not found" {
+		t.Errorf("double revoke err = %v", err)
+	}
+}

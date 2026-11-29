@@ -1,30 +1,38 @@
-package main
+// Package bot implements the Discord slash-command surface of the bridge.
+package bot
 
 import (
 	"fmt"
 	"log"
 
 	"github.com/bwmarrin/discordgo"
+
+	"github.com/t3u-tsu/minecraft-discord-bridge/internal/engine"
 )
 
-func RegisterCommands(s *discordgo.Session, guildID string) {
-	// State.User is normally populated by the gateway; fall back to the API
-	// when a caller registers before the Ready event.
+type Bot struct {
+	Engine       *engine.Engine
+	AdminGuildID string
+}
+
+// RegisterCommands registers the global and admin-guild application
+// commands. Call once per process after the Ready event, when State.User is
+// populated.
+func (b *Bot) RegisterCommands(s *discordgo.Session) {
 	appID := ""
 	if s.State.User != nil {
 		appID = s.State.User.ID
 	}
 	if appID == "" {
-		log.Printf("[DISCORD] State.User.ID is empty, fetching from API...")
+		log.Printf("[bot] State.User.ID is empty, fetching from API...")
 		u, err := s.User("@me")
 		if err != nil {
-			log.Printf("[DISCORD] Error fetching self info: %v", err)
+			log.Printf("[bot] error fetching self info: %v", err)
 			return
 		}
 		appID = u.ID
 	}
-
-	log.Printf("[DISCORD] Registering commands for AppID: %s", appID)
+	log.Printf("[bot] registering commands for AppID: %s", appID)
 
 	globalCommands := []*discordgo.ApplicationCommand{
 		{
@@ -193,43 +201,43 @@ func RegisterCommands(s *discordgo.Session, guildID string) {
 	}
 
 	if _, err := s.ApplicationCommandBulkOverwrite(appID, "", globalCommands); err != nil {
-		log.Printf("[DISCORD] Error overwriting global commands: %v", err)
+		log.Printf("[bot] error overwriting global commands: %v", err)
 	}
-
-	if guildID != "" {
-		if _, err := s.ApplicationCommandBulkOverwrite(appID, guildID, adminCommands); err != nil {
-			log.Printf("[DISCORD] Error overwriting admin commands: %v", err)
+	if b.AdminGuildID != "" {
+		if _, err := s.ApplicationCommandBulkOverwrite(appID, b.AdminGuildID, adminCommands); err != nil {
+			log.Printf("[bot] error overwriting admin commands: %v", err)
 		}
 	}
 }
 
-func AddHandlers(s *discordgo.Session, db *Database, cfg *Config) {
+// AddHandlers registers the interaction handler for all commands.
+func (b *Bot) AddHandlers(s *discordgo.Session) {
 	s.AddHandler(func(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		if i.Type != discordgo.InteractionApplicationCommand {
 			return
 		}
 
 		data := i.ApplicationCommandData()
-		log.Printf("[DISCORD] Received command '%s' from guild '%s'", data.Name, i.GuildID)
+		log.Printf("[bot] received command '%s' from guild '%s'", data.Name, i.GuildID)
 
 		switch data.Name {
 		case "help":
-			handleHelp(s, i)
+			b.handleHelp(s, i)
 		case "join":
-			handleJoin(s, i, db)
+			b.handleJoin(s, i)
 		case "bridge-link":
-			handleLink(s, i, db)
+			b.handleLink(s, i)
 		case "whitelist":
-			handleWhitelist(s, i, db, cfg)
+			b.handleWhitelist(s, i)
 		case "token":
-			handleTokenCommands(s, i, db, cfg)
+			b.handleTokenCommands(s, i)
 		case "links":
-			handleLinksCommands(s, i, db, cfg)
+			b.handleLinksCommands(s, i)
 		}
 	})
 }
 
-func handleHelp(s *discordgo.Session, i *discordgo.InteractionCreate) {
+func (b *Bot) handleHelp(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	embed := &discordgo.MessageEmbed{
 		Title:       "Minecraft Discord Bridge Help",
 		Description: "A multi-tenant Minecraft management tool for Discord.",
@@ -256,8 +264,8 @@ func handleHelp(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	respondWithEmbed(s, i, embed)
 }
 
-func handleJoin(s *discordgo.Session, i *discordgo.InteractionCreate, db *Database) {
-	link, err := db.GetLinkInfo(i.GuildID)
+func (b *Bot) handleJoin(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	link, err := b.Engine.GetLink(i.GuildID)
 	if err != nil || link.RoleID == "" {
 		respondWithError(s, i, "This server is not properly linked or no management role is configured.")
 		return
@@ -281,7 +289,7 @@ func handleJoin(s *discordgo.Session, i *discordgo.InteractionCreate, db *Databa
 	respondWithSuccess(s, i, fmt.Sprintf("✅ Welcome! You have been granted the <@&%s> role.", link.RoleID))
 }
 
-func handleLink(s *discordgo.Session, i *discordgo.InteractionCreate, db *Database) {
+func (b *Bot) handleLink(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	// Role/channel options always carry the raw snowflake ID in Value, while
 	// the resolved objects depend on gateway cache state — read the raw IDs.
 	token := optionValue(i, "token")
@@ -289,7 +297,7 @@ func handleLink(s *discordgo.Session, i *discordgo.InteractionCreate, db *Databa
 	channelID := optionValue(i, "channel")
 	joinEnabled := optionBool(i, "join", true)
 
-	targetServer, err := db.LinkGuild(i.GuildID, token, roleID, channelID, joinEnabled)
+	targetServer, err := b.Engine.LinkGuild(i.GuildID, token, roleID, channelID, joinEnabled)
 	if err != nil {
 		respondWithError(s, i, err.Error())
 		return
@@ -305,8 +313,8 @@ func handleLink(s *discordgo.Session, i *discordgo.InteractionCreate, db *Databa
 	respondWithSuccess(s, i, msg)
 }
 
-func handleWhitelist(s *discordgo.Session, i *discordgo.InteractionCreate, db *Database, cfg *Config) {
-	link, err := db.GetLinkInfo(i.GuildID)
+func (b *Bot) handleWhitelist(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	link, err := b.Engine.GetLink(i.GuildID)
 	if err != nil {
 		respondWithError(s, i, "This Discord server is not linked to any Minecraft server. Use `/bridge-link` first.")
 		return
@@ -331,11 +339,11 @@ func handleWhitelist(s *discordgo.Session, i *discordgo.InteractionCreate, db *D
 	var resp string
 	switch sub.Name {
 	case "list":
-		resp, err = WhitelistList(cfg, link.TargetServer)
+		resp, err = b.Engine.WhitelistList(link.TargetServer)
 	case "add":
-		resp, err = WhitelistAdd(cfg, link.TargetServer, username, subOptionBool(sub, "bedrock", false))
+		resp, err = b.Engine.WhitelistAdd(link.TargetServer, username, subOptionBool(sub, "bedrock", false))
 	case "remove":
-		resp, err = WhitelistRemove(cfg, link.TargetServer, username)
+		resp, err = b.Engine.WhitelistRemove(link.TargetServer, username)
 	}
 	if err != nil {
 		respondWithError(s, i, err.Error())
@@ -345,34 +353,34 @@ func handleWhitelist(s *discordgo.Session, i *discordgo.InteractionCreate, db *D
 	respondWithSuccess(s, i, fmt.Sprintf("🎮 **Minecraft Response:**\n```\n%s\n```", resp))
 }
 
-func handleTokenCommands(s *discordgo.Session, i *discordgo.InteractionCreate, db *Database, cfg *Config) {
-	if i.GuildID != cfg.Discord.AdminGuildID {
+func (b *Bot) handleTokenCommands(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if i.GuildID != b.AdminGuildID {
 		respondWithError(s, i, "This command can only be used in the admin server.")
 		return
 	}
 
 	sub := i.ApplicationCommandData().Options[0]
-	log.Printf("[DISCORD] Handling '/token %s' command", sub.Name)
+	log.Printf("[bot] handling '/token %s' command", sub.Name)
 
 	switch sub.Name {
 	case "create":
 		maxUses := int(subOptionInt(sub, "max_uses", 1))
 		ttlDays := int(subOptionInt(sub, "ttl_days", 0))
-		token, err := InviteCreate(db, cfg, subOptionValue(sub, "server"), subOptionValue(sub, "name"), maxUses, ttlDays)
+		token, err := b.Engine.CreateInvite(subOptionValue(sub, "server"), subOptionValue(sub, "name"), maxUses, ttlDays)
 		if err != nil {
 			respondWithError(s, i, err.Error())
 			return
 		}
 		respondWithSuccess(s, i, "Token Created: "+token)
 	case "list":
-		list, err := db.ListInvitations()
+		invites, err := b.Engine.ListInvites()
 		if err != nil {
 			respondWithError(s, i, err.Error())
 			return
 		}
-		respondWithSuccess(s, i, formatInvitations(list))
+		respondWithSuccess(s, i, formatInvites(invites))
 	case "revoke":
-		if err := db.RevokeInvitation(subOptionValue(sub, "token")); err != nil {
+		if err := b.Engine.RevokeInvite(subOptionValue(sub, "token")); err != nil {
 			respondWithError(s, i, err.Error())
 			return
 		}
@@ -380,8 +388,8 @@ func handleTokenCommands(s *discordgo.Session, i *discordgo.InteractionCreate, d
 	}
 }
 
-func handleLinksCommands(s *discordgo.Session, i *discordgo.InteractionCreate, db *Database, cfg *Config) {
-	if i.GuildID != cfg.Discord.AdminGuildID {
+func (b *Bot) handleLinksCommands(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if i.GuildID != b.AdminGuildID {
 		respondWithError(s, i, "This command can only be used in the admin server.")
 		return
 	}
@@ -390,14 +398,14 @@ func handleLinksCommands(s *discordgo.Session, i *discordgo.InteractionCreate, d
 
 	switch sub.Name {
 	case "list":
-		list, err := db.ListLinks()
+		links, err := b.Engine.ListLinks()
 		if err != nil {
 			respondWithError(s, i, err.Error())
 			return
 		}
-		respondWithSuccess(s, i, formatLinks(list))
+		respondWithSuccess(s, i, formatLinks(links))
 	case "unlink":
-		if err := db.UnlinkGuild(subOptionValue(sub, "guild_id")); err != nil {
+		if err := b.Engine.UnlinkGuild(subOptionValue(sub, "guild_id")); err != nil {
 			respondWithError(s, i, err.Error())
 			return
 		}
@@ -429,10 +437,7 @@ func optionValue(i *discordgo.InteractionCreate, name string) string {
 func optionBool(i *discordgo.InteractionCreate, name string, fallback bool) bool {
 	for _, opt := range i.ApplicationCommandData().Options {
 		if opt.Name == name {
-			if opt.BoolValue() {
-				return true
-			}
-			return false
+			return opt.BoolValue()
 		}
 	}
 	return fallback
@@ -474,7 +479,7 @@ func respondWithError(s *discordgo.Session, i *discordgo.InteractionCreate, msg 
 		},
 	})
 	if err != nil {
-		log.Printf("[DISCORD] Error responding to interaction: %v", err)
+		log.Printf("[bot] error responding to interaction: %v", err)
 	}
 }
 
@@ -486,7 +491,7 @@ func respondWithSuccess(s *discordgo.Session, i *discordgo.InteractionCreate, ms
 		},
 	})
 	if err != nil {
-		log.Printf("[DISCORD] Error responding to interaction: %v", err)
+		log.Printf("[bot] error responding to interaction: %v", err)
 	}
 }
 
@@ -498,6 +503,6 @@ func respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, embe
 		},
 	})
 	if err != nil {
-		log.Printf("[DISCORD] Error responding to interaction: %v", err)
+		log.Printf("[bot] error responding to interaction: %v", err)
 	}
 }

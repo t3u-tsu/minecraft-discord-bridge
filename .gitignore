@@ -1,5 +1,5 @@
-bridge
-minecraft-discord-bridge
+/bridge
+/minecraft-discord-bridge
 *.db
 bridge.sock
 result

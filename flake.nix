@@ -30,6 +30,7 @@
           version = "0.1.0";
           src = ./.;
           vendorHash = "sha256-xEr3iSRPN/aXjk2gO9d1D0sScqdLwU9WZcEFahts+co=";
+          subPackages = [ "cmd/minecraft-discord-bridge" ];
 
           buildInputs = [ pkgs.sqlite ];
           env.CGO_ENABLED = 1;

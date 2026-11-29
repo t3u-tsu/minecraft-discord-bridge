@@ -1,4 +1,5 @@
-package main
+// Package store persists invitations and guild links in SQLite.
+package store
 
 import (
 	"database/sql"
@@ -10,7 +11,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-type Database struct {
+type Store struct {
 	db *sql.DB
 }
 
@@ -47,7 +48,9 @@ var migrations = []struct {
 	{"links", "join_enabled", "ALTER TABLE links ADD COLUMN join_enabled INTEGER NOT NULL DEFAULT 1"},
 }
 
-func InitDB(path string) (*Database, error) {
+// Open connects to the SQLite database at path and applies pending schema
+// migrations in place.
+func Open(path string) (*Store, error) {
 	db, err := sql.Open("sqlite3", path)
 	if err != nil {
 		return nil, err
@@ -70,11 +73,11 @@ func InitDB(path string) (*Database, error) {
 		"UPDATE links SET allowed_channel_id = '' WHERE allowed_channel_id IS NULL",
 	} {
 		if _, err := db.Exec(q); err != nil {
-			log.Printf("[DB] Cleanup failed (%q): %v", q, err)
+			log.Printf("[store] cleanup failed (%q): %v", q, err)
 		}
 	}
 
-	return &Database{db: db}, nil
+	return &Store{db: db}, nil
 }
 
 func migrate(db *sql.DB) error {
@@ -88,7 +91,7 @@ func migrate(db *sql.DB) error {
 		if count > 0 {
 			continue
 		}
-		log.Printf("[DB] Migrating: adding column '%s' to %s", m.column, m.table)
+		log.Printf("[store] migrating: adding column '%s' to %s", m.column, m.table)
 		if _, err := db.Exec(m.ddl); err != nil {
 			return fmt.Errorf("adding column '%s': %w", m.column, err)
 		}
@@ -96,11 +99,8 @@ func migrate(db *sql.DB) error {
 	return nil
 }
 
-func (d *Database) CreateInvitation(token, targetServer, name string, maxUses int, expiresAt string) error {
-	_, err := d.db.Exec(
-		"INSERT INTO invitations (token, target_mc_server, name, max_uses, uses, expires_at) VALUES (?, ?, ?, ?, 0, ?)",
-		token, targetServer, name, maxUses, expiresAt)
-	return err
+func (s *Store) Close() error {
+	return s.db.Close()
 }
 
 type Invitation struct {
@@ -110,29 +110,51 @@ type Invitation struct {
 	CreatedAt    string
 	MaxUses      int
 	Uses         int
-	ExpiresAt    string
+	ExpiresAt    *time.Time
 }
 
-func (d *Database) ListInvitations() ([]Invitation, error) {
-	rows, err := d.db.Query("SELECT token, target_mc_server, name, created_at, max_uses, uses, COALESCE(expires_at, '') FROM invitations")
-	if err != nil {
-		return nil, err
+func (s *Store) CreateInvitation(token, targetServer, name string, maxUses int, expiresAt *time.Time) error {
+	var expires any
+	if expiresAt != nil {
+		expires = expiresAt.UTC().Format(time.RFC3339)
 	}
-	defer rows.Close()
+	_, err := s.db.Exec(
+		"INSERT INTO invitations (token, target_mc_server, name, max_uses, uses, expires_at) VALUES (?, ?, ?, ?, 0, ?)",
+		token, targetServer, name, maxUses, expires)
+	return err
+}
 
+func scanInvitations(rows *sql.Rows) ([]Invitation, error) {
+	defer rows.Close()
 	var list []Invitation
 	for rows.Next() {
 		var i Invitation
-		if err := rows.Scan(&i.Token, &i.TargetServer, &i.Name, &i.CreatedAt, &i.MaxUses, &i.Uses, &i.ExpiresAt); err != nil {
+		var expires sql.NullString
+		if err := rows.Scan(&i.Token, &i.TargetServer, &i.Name, &i.CreatedAt, &i.MaxUses, &i.Uses, &expires); err != nil {
 			return nil, err
+		}
+		if expires.Valid {
+			t, err := time.Parse(time.RFC3339, expires.String)
+			if err != nil {
+				return nil, fmt.Errorf("token %s has invalid expiry %q: %w", i.Token, expires.String, err)
+			}
+			i.ExpiresAt = &t
 		}
 		list = append(list, i)
 	}
 	return list, rows.Err()
 }
 
-func (d *Database) RevokeInvitation(token string) error {
-	res, err := d.db.Exec("DELETE FROM invitations WHERE token = ?", token)
+func (s *Store) ListInvitations() ([]Invitation, error) {
+	rows, err := s.db.Query("SELECT token, target_mc_server, name, created_at, max_uses, uses, expires_at FROM invitations")
+	if err != nil {
+		return nil, err
+	}
+	return scanInvitations(rows)
+}
+
+func (s *Store) RevokeInvitation(token string) error {
+	res, err := s.db.Exec("DELETE FROM invitations WHERE token = ?", token)
 	if err != nil {
 		return err
 	}
@@ -143,20 +165,21 @@ func (d *Database) RevokeInvitation(token string) error {
 	return nil
 }
 
-// LinkGuild consumes one use of the token and upserts the guild link, both in
-// one transaction so two concurrent links cannot exceed max_uses.
-func (d *Database) LinkGuild(guildID, token, roleID, channelID string, joinEnabled bool) (string, error) {
-	tx, err := d.db.Begin()
+// ConsumeAndLink spends one use of the token and upserts the guild link, both
+// inside one transaction so concurrent links cannot exceed max_uses.
+func (s *Store) ConsumeAndLink(guildID, token, roleID, channelID string, joinEnabled bool) (string, error) {
+	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
 
-	var targetServer, expiresAt string
+	var targetServer string
 	var maxUses, uses int
+	var expires sql.NullString
 	err = tx.QueryRow(
-		"SELECT target_mc_server, COALESCE(expires_at, ''), max_uses, uses FROM invitations WHERE token = ?",
-		token).Scan(&targetServer, &expiresAt, &maxUses, &uses)
+		"SELECT target_mc_server, max_uses, uses, expires_at FROM invitations WHERE token = ?",
+		token).Scan(&targetServer, &maxUses, &uses, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", errors.New("invalid token")
 	}
@@ -166,8 +189,8 @@ func (d *Database) LinkGuild(guildID, token, roleID, channelID string, joinEnabl
 	if maxUses > 0 && uses >= maxUses {
 		return "", errors.New("token has no uses left")
 	}
-	if expiresAt != "" {
-		expiry, err := time.Parse(time.RFC3339, expiresAt)
+	if expires.Valid {
+		expiry, err := time.Parse(time.RFC3339, expires.String)
 		if err != nil {
 			return "", fmt.Errorf("token has invalid expiry: %w", err)
 		}
@@ -180,7 +203,7 @@ func (d *Database) LinkGuild(guildID, token, roleID, channelID string, joinEnabl
 		return "", err
 	}
 
-	// upsert (not INSERT OR REPLACE) keeps linked_at.
+	// The upsert (not INSERT OR REPLACE) keeps linked_at across re-links.
 	_, err = tx.Exec(`
 		INSERT INTO links (guild_id, target_mc_server, management_role_id, allowed_channel_id, join_enabled)
 		VALUES (?, ?, ?, ?, ?)
@@ -197,19 +220,7 @@ func (d *Database) LinkGuild(guildID, token, roleID, channelID string, joinEnabl
 	return targetServer, tx.Commit()
 }
 
-func (d *Database) UnlinkGuild(guildID string) error {
-	res, err := d.db.Exec("DELETE FROM links WHERE guild_id = ?", guildID)
-	if err != nil {
-		return err
-	}
-	count, _ := res.RowsAffected()
-	if count == 0 {
-		return errors.New("guild link not found")
-	}
-	return nil
-}
-
-type LinkInfo struct {
+type Link struct {
 	GuildID      string
 	TargetServer string
 	RoleID       string
@@ -217,32 +228,30 @@ type LinkInfo struct {
 	JoinEnabled  bool
 }
 
-func (d *Database) GetLinkInfo(guildID string) (LinkInfo, error) {
-	var link LinkInfo
-	var joinEnabled bool
-	err := d.db.QueryRow(
+func (s *Store) GetLink(guildID string) (Link, error) {
+	var l Link
+	err := s.db.QueryRow(
 		"SELECT guild_id, target_mc_server, management_role_id, allowed_channel_id, join_enabled FROM links WHERE guild_id = ?",
-		guildID).Scan(&link.GuildID, &link.TargetServer, &link.RoleID, &link.ChannelID, &joinEnabled)
+		guildID).Scan(&l.GuildID, &l.TargetServer, &l.RoleID, &l.ChannelID, &l.JoinEnabled)
 	if errors.Is(err, sql.ErrNoRows) {
-		return LinkInfo{}, errors.New("this guild is not linked to any Minecraft server")
+		return Link{}, errors.New("this guild is not linked to any Minecraft server")
 	}
 	if err != nil {
-		return LinkInfo{}, err
+		return Link{}, err
 	}
-	link.JoinEnabled = joinEnabled
-	return link, nil
+	return l, nil
 }
 
-func (d *Database) ListLinks() ([]LinkInfo, error) {
-	rows, err := d.db.Query("SELECT guild_id, target_mc_server, management_role_id, allowed_channel_id, join_enabled FROM links")
+func (s *Store) ListLinks() ([]Link, error) {
+	rows, err := s.db.Query("SELECT guild_id, target_mc_server, management_role_id, allowed_channel_id, join_enabled FROM links")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var list []LinkInfo
+	var list []Link
 	for rows.Next() {
-		var l LinkInfo
+		var l Link
 		if err := rows.Scan(&l.GuildID, &l.TargetServer, &l.RoleID, &l.ChannelID, &l.JoinEnabled); err != nil {
 			return nil, err
 		}
@@ -251,8 +260,8 @@ func (d *Database) ListLinks() ([]LinkInfo, error) {
 	return list, rows.Err()
 }
 
-func (d *Database) SetJoinEnabled(guildID string, enabled bool) error {
-	res, err := d.db.Exec("UPDATE links SET join_enabled = ? WHERE guild_id = ?", enabled, guildID)
+func (s *Store) UnlinkGuild(guildID string) error {
+	res, err := s.db.Exec("DELETE FROM links WHERE guild_id = ?", guildID)
 	if err != nil {
 		return err
 	}
@@ -263,6 +272,14 @@ func (d *Database) SetJoinEnabled(guildID string, enabled bool) error {
 	return nil
 }
 
-func (d *Database) Close() {
-	d.db.Close()
+func (s *Store) SetJoinEnabled(guildID string, enabled bool) error {
+	res, err := s.db.Exec("UPDATE links SET join_enabled = ? WHERE guild_id = ?", enabled, guildID)
+	if err != nil {
+		return err
+	}
+	count, _ := res.RowsAffected()
+	if count == 0 {
+		return errors.New("guild link not found")
+	}
+	return nil
 }
