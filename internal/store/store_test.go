@@ -124,7 +124,7 @@ func TestTokenExpiry(t *testing.T) {
 	}
 }
 
-func TestLinkUpsert(t *testing.T) {
+func TestLinkUpsertPreservesLinkedAt(t *testing.T) {
 	st := testStore(t)
 
 	if err := st.CreateInvitation("tok", "srv", "A", 0, nil); err != nil {
@@ -134,18 +134,24 @@ func TestLinkUpsert(t *testing.T) {
 		t.Fatal(err)
 	}
 	var linkedAt string
-	link, err := st.GetLink("g1")
-	if err != nil {
+	if err := st.db.QueryRow("SELECT linked_at FROM links WHERE guild_id = 'g1'").Scan(&linkedAt); err != nil {
 		t.Fatal(err)
 	}
-	_ = linkedAt
 
 	// Re-link with the same (unlimited) token updates settings without
-	// resetting the link row.
+	// resetting linked_at — the reason the upsert avoids INSERT OR REPLACE.
 	if _, err := st.ConsumeAndLink("g1", "tok", "r2", "", false); err != nil {
 		t.Fatal(err)
 	}
-	link, err = st.GetLink("g1")
+	var linkedAt2 string
+	if err := st.db.QueryRow("SELECT linked_at FROM links WHERE guild_id = 'g1'").Scan(&linkedAt2); err != nil {
+		t.Fatal(err)
+	}
+	if linkedAt != linkedAt2 {
+		t.Errorf("re-link reset linked_at: %q -> %q", linkedAt, linkedAt2)
+	}
+
+	link, err := st.GetLink("g1")
 	if err != nil || link.RoleID != "r2" || link.ChannelID != "" || link.JoinEnabled {
 		t.Errorf("GetLink after re-link = %+v, %v", link, err)
 	}

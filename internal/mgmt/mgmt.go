@@ -46,7 +46,7 @@ type Response struct {
 	Error   string `json:"error,omitempty"`
 }
 
-type Invitation struct {
+type invitationWire struct {
 	Token     string `json:"token"`
 	Server    string `json:"server"`
 	Name      string `json:"name"`
@@ -55,7 +55,7 @@ type Invitation struct {
 	ExpiresAt string `json:"expires_at"` // "" = never
 }
 
-type Link struct {
+type linkWire struct {
 	GuildID     string `json:"guild_id"`
 	Server      string `json:"server"`
 	RoleID      string `json:"role_id"`
@@ -69,9 +69,10 @@ type Server struct {
 	Engine      *engine.Engine
 }
 
-// ListenAndServe accepts connections until the listener fails. The socket
-// is world-writable by group (0660) but connections are additionally
-// filtered by peer UID in peerAllowed.
+// ListenAndServe accepts connections until the listener fails, then
+// returns the error; systemd restarts the service. The socket is
+// group-writable (0660) but connections are additionally filtered by peer
+// UID in peerAllowed.
 func (s *Server) ListenAndServe() error {
 	os.RemoveAll(s.SocketPath)
 	l, err := net.Listen("unix", s.SocketPath)
@@ -86,8 +87,7 @@ func (s *Server) ListenAndServe() error {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
-			log.Printf("[mgmt] accept error: %v", err)
-			continue
+			return err
 		}
 		if !s.peerAllowed(conn) {
 			conn.Close()
@@ -105,15 +105,22 @@ func (s *Server) peerAllowed(conn net.Conn) bool {
 		log.Printf("[mgmt] could not read peer credentials, rejecting: %v", err)
 		return false
 	}
-	if uid == 0 || int(uid) == os.Getuid() {
+	if !uidAllowed(uid, os.Getuid(), s.AllowedUIDs) {
+		log.Printf("[mgmt] rejecting connection from uid %d", uid)
+		return false
+	}
+	return true
+}
+
+func uidAllowed(uid uint32, processUID int, extraAllowed []uint32) bool {
+	if uid == 0 || int(uid) == processUID {
 		return true
 	}
-	for _, allowed := range s.AllowedUIDs {
+	for _, allowed := range extraAllowed {
 		if uid == allowed {
 			return true
 		}
 	}
-	log.Printf("[mgmt] rejecting connection from uid %d", uid)
 	return false
 }
 
@@ -185,14 +192,14 @@ func (s *Server) dispatch(req Request) Response {
 		if err != nil {
 			return errorResponse(err.Error())
 		}
-		out := make([]Invitation, 0, len(invites))
+		out := make([]invitationWire, 0, len(invites))
 		for _, i := range invites {
 			expires := ""
 			if i.ExpiresAt != nil {
 				expires = i.ExpiresAt.UTC().Format(time.RFC3339)
 			}
-			out = append(out, Invitation{
-				Token: i.Token, Server: i.TargetServer, Name: i.Name,
+			out = append(out, invitationWire{
+				Token: i.Token, Server: i.Server, Name: i.Name,
 				Uses: i.Uses, MaxUses: i.MaxUses, ExpiresAt: expires,
 			})
 		}
@@ -207,9 +214,9 @@ func (s *Server) dispatch(req Request) Response {
 		if err != nil {
 			return errorResponse(err.Error())
 		}
-		out := make([]Link, 0, len(links))
+		out := make([]linkWire, 0, len(links))
 		for _, l := range links {
-			out = append(out, Link{
+			out = append(out, linkWire{
 				GuildID: l.GuildID, Server: l.TargetServer, RoleID: l.RoleID,
 				ChannelID: l.ChannelID, JoinEnabled: l.JoinEnabled,
 			})

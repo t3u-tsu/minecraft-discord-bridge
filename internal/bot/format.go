@@ -5,12 +5,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/t3u-tsu/minecraft-discord-bridge/internal/store"
+	"github.com/t3u-tsu/minecraft-discord-bridge/internal/engine"
 )
 
-// Discord-facing plain-text listings of the store rows.
+// Discord-facing plain-text listings of the engine's domain rows.
 
-func formatInvites(invites []store.Invitation) string {
+func formatInvites(invites []engine.Invitation) string {
 	if len(invites) == 0 {
 		return "No active invitation tokens."
 	}
@@ -24,12 +24,12 @@ func formatInvites(invites []store.Invitation) string {
 		if i.ExpiresAt != nil {
 			expires = i.ExpiresAt.UTC().Format(time.RFC3339)
 		}
-		fmt.Fprintf(&sb, "- `%s` | %s | %s | uses %s | expires %s\n", i.Token, i.TargetServer, i.Name, uses, expires)
+		fmt.Fprintf(&sb, "- `%s` | %s | %s | uses %s | expires %s\n", i.Token, i.Server, i.Name, uses, expires)
 	}
 	return sb.String()
 }
 
-func formatLinks(links []store.Link) string {
+func formatLinks(links []engine.Link) string {
 	if len(links) == 0 {
 		return "No linked Discord servers."
 	}

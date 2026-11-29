@@ -151,6 +151,26 @@ func TestProtocol(t *testing.T) {
 	}
 }
 
+func TestUIDAllowed(t *testing.T) {
+	cases := []struct {
+		uid   uint32
+		self  int
+		extra []uint32
+		want  bool
+	}{
+		{uid: 0, self: 1000, want: true},    // root
+		{uid: 1000, self: 1000, want: true}, // the process itself
+		{uid: 1001, self: 1000, extra: []uint32{1001}, want: true},
+		{uid: 1001, self: 1000, extra: []uint32{1002}, want: false},
+		{uid: 1001, self: 1000, want: false},
+	}
+	for _, tc := range cases {
+		if got := uidAllowed(tc.uid, tc.self, tc.extra); got != tc.want {
+			t.Errorf("uidAllowed(%d, %d, %v) = %v, want %v", tc.uid, tc.self, tc.extra, got, tc.want)
+		}
+	}
+}
+
 // A second connection gets its own request loop; also proves the same
 // server handles concurrent clients.
 func TestConcurrentClients(t *testing.T) {

@@ -272,7 +272,7 @@ func (b *Bot) handleJoin(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	}
 
 	if !link.JoinEnabled {
-		respondWithError(s, i, fmt.Sprintf("Joining is not open here. Ask an admin to grant you the <@&%s> role.", link.RoleID))
+		respondWithError(s, i, joinBlocked(link))
 		return
 	}
 
@@ -320,13 +320,8 @@ func (b *Bot) handleWhitelist(s *discordgo.Session, i *discordgo.InteractionCrea
 		return
 	}
 
-	if link.ChannelID != "" && i.ChannelID != link.ChannelID {
-		respondWithError(s, i, fmt.Sprintf("This command can only be used in <#%s>.", link.ChannelID))
-		return
-	}
-
-	if link.RoleID != "" && !memberHasRole(i, link.RoleID) {
-		respondWithError(s, i, fmt.Sprintf("You need the <@&%s> role to use this command. Use `/join` to get it.", link.RoleID))
+	if msg := whitelistBlocked(i, link); msg != "" {
+		respondWithError(s, i, msg)
 		return
 	}
 
