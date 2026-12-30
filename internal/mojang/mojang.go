@@ -4,12 +4,16 @@ package mojang
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"time"
 )
 
 var httpClient = &http.Client{Timeout: 10 * time.Second}
+
+var playerIDRegex = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
 
 type profile struct {
 	ID   string `json:"id"`
@@ -25,7 +29,7 @@ func ResolveUUID(username string) (string, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNoContent {
+	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
 		return "", fmt.Errorf("player not found: %s", username)
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -33,8 +37,11 @@ func ResolveUUID(username string) (string, error) {
 	}
 
 	var p profile
-	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&p); err != nil {
 		return "", err
+	}
+	if !playerIDRegex.MatchString(p.ID) {
+		return "", fmt.Errorf("mojang api returned invalid player id: %q", p.ID)
 	}
 	return p.ID, nil
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -48,13 +49,52 @@ var migrations = []struct {
 	{"links", "join_enabled", "ALTER TABLE links ADD COLUMN join_enabled INTEGER NOT NULL DEFAULT 1"},
 }
 
+const sqliteDSNParams = "_busy_timeout=5000&_journal_mode=WAL&_txlock=immediate"
+
+func sqliteDSN(path string) string {
+	if path == "" {
+		return path
+	}
+	return path + "?" + sqliteDSNParams
+}
+
+func prepareDatabaseFile(path string) error {
+	if path == ":memory:" || path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
+}
+
+func tightenDatabasePermissions(path string) error {
+	if path == ":memory:" || path == "" {
+		return nil
+	}
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(p, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // Open connects to the SQLite database at path and applies pending schema
 // migrations in place.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite3", path)
+	if err := prepareDatabaseFile(path); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite3", sqliteDSN(path))
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
 
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
@@ -75,6 +115,11 @@ func Open(path string) (*Store, error) {
 		if _, err := db.Exec(q); err != nil {
 			log.Printf("[store] cleanup failed (%q): %v", q, err)
 		}
+	}
+
+	if err := tightenDatabasePermissions(path); err != nil {
+		db.Close()
+		return nil, err
 	}
 
 	return &Store{db: db}, nil
@@ -175,19 +220,15 @@ func (s *Store) ConsumeAndLink(guildID, token, roleID, channelID string, joinEna
 	defer tx.Rollback()
 
 	var targetServer string
-	var maxUses, uses int
 	var expires sql.NullString
 	err = tx.QueryRow(
-		"SELECT target_mc_server, max_uses, uses, expires_at FROM invitations WHERE token = ?",
-		token).Scan(&targetServer, &maxUses, &uses, &expires)
+		"SELECT target_mc_server, expires_at FROM invitations WHERE token = ?",
+		token).Scan(&targetServer, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", errors.New("invalid token")
 	}
 	if err != nil {
 		return "", err
-	}
-	if maxUses > 0 && uses >= maxUses {
-		return "", errors.New("token has no uses left")
 	}
 	if expires.Valid {
 		expiry, err := time.Parse(time.RFC3339, expires.String)
@@ -199,8 +240,18 @@ func (s *Store) ConsumeAndLink(guildID, token, roleID, channelID string, joinEna
 		}
 	}
 
-	if _, err := tx.Exec("UPDATE invitations SET uses = uses + 1 WHERE token = ?", token); err != nil {
+	res, err := tx.Exec(
+		"UPDATE invitations SET uses = uses + 1 WHERE token = ? AND (max_uses = 0 OR uses < max_uses)",
+		token)
+	if err != nil {
 		return "", err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return "", err
+	}
+	if affected != 1 {
+		return "", errors.New("token has no uses left")
 	}
 
 	// The upsert (not INSERT OR REPLACE) keeps linked_at across re-links.

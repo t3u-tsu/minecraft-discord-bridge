@@ -54,7 +54,8 @@
             doCheck = true;
             checkPhase = ''
               runHook preCheck
-              go test ./...
+              go vet ./...
+              go test -race ./...
               runHook postCheck
             '';
             installPhase = ''

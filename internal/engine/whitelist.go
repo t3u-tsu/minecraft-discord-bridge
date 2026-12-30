@@ -19,41 +19,45 @@ func (e *Engine) WhitelistList(server string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return e.rconExecute(srv, "whitelist list")
+	return e.rconExecute(server, srv, "whitelist list")
 }
 
-// WhitelistAdd adds username (a plain gamertag when bedrock is set) after
-// validating it. Java players are added by UUID: the name could be renamed
-// between the profile lookup and the add. Bedrock players have no Mojang
-// profile and are added by their prefixed name.
 func (e *Engine) WhitelistAdd(server, username string, bedrock bool) (string, error) {
 	srv, err := e.server(server)
 	if err != nil {
 		return "", err
 	}
 
+	command := ""
 	if bedrock {
 		if !validBedrockGamertag(username) {
 			return "", errors.New("invalid Bedrock gamertag")
 		}
-		return e.rconExecute(srv, "whitelist add "+srv.BedrockPrefix+username)
+		command = "whitelist add " + srv.BedrockPrefix + username
+	} else {
+		if !validJavaUsername(username) {
+			return "", errors.New("invalid Minecraft username")
+		}
+		uuid, err := resolveUUID(username)
+		if err != nil {
+			return "", fmt.Errorf("UUID resolution failed: %w", err)
+		}
+		if !validMojangID(uuid) {
+			return "", errors.New("UUID resolution failed: invalid UUID")
+		}
+		command = "whitelist add " + dashedUUID(uuid)
 	}
 
-	if !validJavaUsername(username) {
-		return "", errors.New("invalid Minecraft username")
-	}
-	uuid, err := resolveUUID(username)
-	if err != nil {
-		return "", fmt.Errorf("UUID resolution failed: %w", err)
-	}
-	return e.rconExecute(srv, "whitelist add "+dashedUUID(uuid))
+	mu := e.whitelistMutex(server)
+	mu.Lock()
+	defer mu.Unlock()
+	return e.rconExecute(server, srv, command)
 }
 
-// WhitelistRemove edits whitelist.json directly instead of using the RCON
-// "whitelist remove" command: the file is keyed by UUID, so renamed or
-// Bedrock players — which the RCON command cannot resolve — can only be
-// removed this way. The username matches with or without the Bedrock prefix.
 func (e *Engine) WhitelistRemove(server, username string) (string, error) {
+	if strings.TrimSpace(username) == "" {
+		return "", errors.New("username is required")
+	}
 	srv, err := e.server(server)
 	if err != nil {
 		return "", err
@@ -62,17 +66,19 @@ func (e *Engine) WhitelistRemove(server, username string) (string, error) {
 		return "", errors.New("whitelist_path not configured")
 	}
 
+	mu := e.whitelistMutex(server)
+	mu.Lock()
+	defer mu.Unlock()
+
 	entries, err := readWhitelistFile(srv.WhitelistPath)
 	if err != nil {
 		return "", err
 	}
 
-	want := strings.TrimPrefix(username, srv.BedrockPrefix)
 	kept := make([]WhitelistEntry, 0, len(entries))
 	removed := false
 	for _, entry := range entries {
-		stored := strings.TrimPrefix(entry.Name, srv.BedrockPrefix)
-		if strings.EqualFold(stored, want) {
+		if whitelistNameMatches(entry.Name, username, srv.BedrockPrefix) {
 			removed = true
 			continue
 		}
@@ -85,7 +91,14 @@ func (e *Engine) WhitelistRemove(server, username string) (string, error) {
 	if err := writeWhitelistFile(srv.WhitelistPath, kept); err != nil {
 		return "", err
 	}
-	return e.rconExecute(srv, "whitelist reload")
+	return e.rconExecute(server, srv, "whitelist reload")
+}
+
+func whitelistNameMatches(storedName, username, bedrockPrefix string) bool {
+	if strings.EqualFold(storedName, username) {
+		return true
+	}
+	return bedrockPrefix != "" && strings.EqualFold(storedName, bedrockPrefix+username)
 }
 
 func readWhitelistFile(path string) ([]WhitelistEntry, error) {
@@ -113,7 +126,10 @@ func writeWhitelistFile(path string, entries []WhitelistEntry) error {
 	}
 
 	mode := os.FileMode(0o644)
-	if info, err := os.Stat(path); err == nil {
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular whitelist path %s", path)
+		}
 		mode = info.Mode().Perm()
 	}
 
@@ -123,9 +139,16 @@ func writeWhitelistFile(path string, entries []WhitelistEntry) error {
 	}
 	tmpPath := tmp.Name()
 
-	if _, err := tmp.Write(data); err != nil {
+	cleanup := func() {
 		tmp.Close()
 		os.Remove(tmpPath)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return fmt.Errorf("writing whitelist: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
 		return fmt.Errorf("writing whitelist: %w", err)
 	}
 	if err := tmp.Close(); err != nil {

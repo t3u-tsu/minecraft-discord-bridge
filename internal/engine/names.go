@@ -7,12 +7,11 @@ import (
 	"github.com/t3u-tsu/minecraft-discord-bridge/internal/mojang"
 )
 
-// Java Edition names per Mojang rules: letters, digits and underscores,
-// up to 16 chars.
 var javaUsernameRegex = regexp.MustCompile(`^[A-Za-z0-9_]{1,16}$`)
 
-// Xbox gamertags are looser: 3-20 chars and may contain spaces.
-var bedrockGamertagRegex = regexp.MustCompile(`^[A-Za-z0-9_ .]{3,20}$`)
+var bedrockGamertagRegex = regexp.MustCompile(`^[A-Za-z0-9_.]{3,20}$`)
+
+var mojangIDRegex = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
 
 func validJavaUsername(username string) bool {
 	return javaUsernameRegex.MatchString(username)
@@ -22,11 +21,12 @@ func validBedrockGamertag(gamertag string) bool {
 	return bedrockGamertagRegex.MatchString(gamertag)
 }
 
-// resolveUUID is a variable so tests can stub the Mojang API.
+func validMojangID(id string) bool {
+	return mojangIDRegex.MatchString(id)
+}
+
 var resolveUUID = mojang.ResolveUUID
 
-// dashedUUID turns Mojang's undashed form into the dashed one that
-// Minecraft's whitelist command accepts.
 func dashedUUID(id string) string {
 	if strings.Contains(id, "-") || len(id) != 32 {
 		return id

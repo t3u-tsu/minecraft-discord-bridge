@@ -6,7 +6,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/t3u-tsu/minecraft-discord-bridge/internal/config"
 	"github.com/t3u-tsu/minecraft-discord-bridge/internal/store"
@@ -15,11 +18,16 @@ import (
 // fakeConn records the commands the engine sends and answers them with
 // replies, standing in for *rcon.Client via the dial hook.
 type fakeConn struct {
+	mu       *sync.Mutex
 	commands *[]string
 	replies  map[string]string
 }
 
 func (c *fakeConn) Execute(command string) (string, error) {
+	if c.mu != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+	}
 	*c.commands = append(*c.commands, command)
 	if reply, ok := c.replies[command]; ok {
 		return reply, nil
@@ -50,9 +58,10 @@ func newTestEngine(t *testing.T) (*Engine, *[]string, *store.Store) {
 	}
 
 	var commands []string
+	var mu sync.Mutex
 	oldDial := dial
 	dial = func(config.Server) (rconConn, error) {
-		return &fakeConn{commands: &commands}, nil
+		return &fakeConn{commands: &commands, mu: &mu}, nil
 	}
 	t.Cleanup(func() { dial = oldDial })
 
@@ -69,8 +78,11 @@ func TestWhitelistAddSendsUUIDAndBedrockPrefix(t *testing.T) {
 	if _, err := e.WhitelistAdd("srv", "Notch", false); err != nil {
 		t.Fatalf("java add: %v", err)
 	}
-	if _, err := e.WhitelistAdd("srv", "Bedrock 12", true); err != nil {
+	if _, err := e.WhitelistAdd("srv", "Bedrock12", true); err != nil {
 		t.Fatalf("bedrock add: %v", err)
+	}
+	if _, err := e.WhitelistAdd("srv", "Bedrock 12", true); err == nil || err.Error() != "invalid Bedrock gamertag" {
+		t.Errorf("whitespace gamertag err = %v", err)
 	}
 	if _, err := e.WhitelistAdd("srv", "bad name!!", true); err == nil || err.Error() != "invalid Bedrock gamertag" {
 		t.Errorf("bad gamertag err = %v", err)
@@ -84,7 +96,7 @@ func TestWhitelistAddSendsUUIDAndBedrockPrefix(t *testing.T) {
 
 	want := []string{
 		"whitelist add 069a79f4-44e9-4726-a5be-fca90e38aaf5",
-		"whitelist add .Bedrock 12",
+		"whitelist add .Bedrock12",
 	}
 	if fmt.Sprint(*commands) != fmt.Sprint(want) {
 		t.Errorf("commands sent = %q, want %q", *commands, want)
@@ -204,5 +216,206 @@ func TestDashedUUID(t *testing.T) {
 		if got := dashedUUID(in); got != want {
 			t.Errorf("dashedUUID(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestWhitelistAddRejectsInvalidResolvedUUID(t *testing.T) {
+	e, _, _ := newTestEngine(t)
+	oldResolve := resolveUUID
+	resolveUUID = func(string) (string, error) { return "not-a-uuid", nil }
+	t.Cleanup(func() { resolveUUID = oldResolve })
+
+	if _, err := e.WhitelistAdd("srv", "Notch", false); err == nil {
+		t.Fatal("expected invalid resolved UUID to be rejected")
+	}
+}
+
+func TestWhitelistRemoveRejectsEmptyAndDoesNotStripEntryPrefix(t *testing.T) {
+	e, _, _ := newTestEngine(t)
+	whitelistPath := e.cfg.Servers["srv"].WhitelistPath
+	entries := `[{"uuid":"u1","name":"Notch"},{"uuid":"u2","name":".Notch"}]`
+	if err := os.WriteFile(whitelistPath, []byte(entries), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, empty := range []string{"", "   "} {
+		if _, err := e.WhitelistRemove("srv", empty); err == nil || err.Error() != "username is required" {
+			t.Errorf("remove %q err = %v", empty, err)
+		}
+	}
+
+	if _, err := e.WhitelistRemove("srv", ".Notch"); err != nil {
+		t.Fatalf("remove .Notch: %v", err)
+	}
+	data, err := os.ReadFile(whitelistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"Notch"`) || strings.Contains(string(data), `".Notch"`) {
+		t.Errorf("prefix stripping removed wrong entries: %s", data)
+	}
+}
+
+func TestWhitelistRemoveUnprefixedBedrockInput(t *testing.T) {
+	e, _, _ := newTestEngine(t)
+	whitelistPath := e.cfg.Servers["srv"].WhitelistPath
+	if err := os.WriteFile(whitelistPath, []byte(`[{"uuid":"g","name":".Bedrock12"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.WhitelistRemove("srv", "Bedrock12"); err != nil {
+		t.Fatalf("remove unprefixed bedrock: %v", err)
+	}
+	data, err := os.ReadFile(whitelistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(data)) != "[]" {
+		t.Errorf("entry not removed: %s", data)
+	}
+}
+
+func TestWhitelistRemoveSerializesConcurrentEdits(t *testing.T) {
+	e, _, _ := newTestEngine(t)
+	whitelistPath := e.cfg.Servers["srv"].WhitelistPath
+	entries := `[{"uuid":"u1","name":"One"},{"uuid":"u2","name":"Two"}]`
+	if err := os.WriteFile(whitelistPath, []byte(entries), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, name := range []string{"One", "Two"} {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			_, err := e.WhitelistRemove("srv", name)
+			errs <- err
+		}(name)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent remove failed: %v", err)
+		}
+	}
+	data, err := os.ReadFile(whitelistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(data)) != "[]" {
+		t.Errorf("concurrent removals lost an edit: %s", data)
+	}
+}
+
+func TestRCONConcurrencyPerServerIsLimited(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	cfg := &config.Config{Servers: map[string]config.Server{
+		"srv": {Network: "tcp", Address: "127.0.0.1:1"},
+	}}
+	e := New(cfg, st)
+
+	var current, peak atomic.Int32
+	oldDial := dial
+	dial = func(config.Server) (rconConn, error) {
+		return &concurrencyConn{current: &current, peak: &peak}, nil
+	}
+	t.Cleanup(func() { dial = oldDial })
+
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := e.WhitelistList("srv"); err != nil {
+				t.Errorf("WhitelistList: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if peak.Load() > maxConcurrentRCONPerServer {
+		t.Errorf("peak concurrent RCON ops = %d, want <= %d", peak.Load(), maxConcurrentRCONPerServer)
+	}
+	if peak.Load() < 1 {
+		t.Error("expected at least one RCON op")
+	}
+}
+
+type concurrencyConn struct {
+	current *atomic.Int32
+	peak    *atomic.Int32
+}
+
+func (c *concurrencyConn) Execute(string) (string, error) {
+	n := c.current.Add(1)
+	for {
+		peak := c.peak.Load()
+		if n <= peak || c.peak.CompareAndSwap(peak, n) {
+			break
+		}
+	}
+	time.Sleep(10 * time.Millisecond)
+	c.current.Add(-1)
+	return "OK", nil
+}
+
+func (c *concurrencyConn) Close() error { return nil }
+
+func TestCreateInviteRejectsNegativeLimits(t *testing.T) {
+	e, _, st := newTestEngine(t)
+	if _, err := e.CreateInvite("srv", "x", -1, 0); err == nil || err.Error() != "max_uses must not be negative" {
+		t.Errorf("negative max_uses err = %v", err)
+	}
+	if _, err := e.CreateInvite("srv", "x", 1, -1); err == nil || err.Error() != "ttl_days must not be negative" {
+		t.Errorf("negative ttl_days err = %v", err)
+	}
+	invites, err := st.ListInvitations()
+	if err != nil || len(invites) != 0 {
+		t.Errorf("negative invite persisted: %v %v", invites, err)
+	}
+}
+
+func TestWriteWhitelistFileRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.json")
+	original := `[{"uuid":"u","name":"Notch"}]`
+	if err := os.WriteFile(target, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "whitelist.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeWhitelistFile(link, []WhitelistEntry{{UUID: "x", Name: "Other"}}); err == nil {
+		t.Fatal("expected symlink overwrite to be rejected")
+	}
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("symlink was replaced")
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != original {
+		t.Errorf("target modified: %s", data)
+	}
+
+	subdir := filepath.Join(dir, "not-regular")
+	if err := os.Mkdir(subdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeWhitelistFile(subdir, nil); err == nil {
+		t.Fatal("expected non-regular overwrite to be rejected")
 	}
 }

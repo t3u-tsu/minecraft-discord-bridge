@@ -21,6 +21,12 @@ import (
 // ProtocolVersion is the wire version of the management protocol.
 const ProtocolVersion = 1
 
+const (
+	maxConcurrentConnections = 16
+	requestReadTimeout       = 30 * time.Second
+	requestWriteTimeout      = 10 * time.Second
+)
+
 // Request is one JSON object per line. Field names are the wire contract.
 type Request struct {
 	Version    int    `json:"v"`
@@ -73,8 +79,24 @@ type Server struct {
 // returns the error; systemd restarts the service. The socket is
 // group-writable (0660) but connections are additionally filtered by peer
 // UID in peerAllowed.
+func removeStaleSocket(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("refusing to remove non-socket path %s", path)
+	}
+	return os.Remove(path)
+}
+
 func (s *Server) ListenAndServe() error {
-	os.RemoveAll(s.SocketPath)
+	if err := removeStaleSocket(s.SocketPath); err != nil {
+		return err
+	}
 	l, err := net.Listen("unix", s.SocketPath)
 	if err != nil {
 		return err
@@ -84,6 +106,7 @@ func (s *Server) ListenAndServe() error {
 		return err
 	}
 	log.Printf("[mgmt] listening on %s", s.SocketPath)
+	sem := make(chan struct{}, maxConcurrentConnections)
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -93,7 +116,11 @@ func (s *Server) ListenAndServe() error {
 			conn.Close()
 			continue
 		}
-		go s.handleConnection(conn)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem }()
+			s.handleConnection(conn)
+		}()
 	}
 }
 
@@ -153,11 +180,24 @@ func peerUID(conn net.Conn) (uint32, error) {
 func (s *Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 	scanner := bufio.NewScanner(conn)
-	for scanner.Scan() {
-		writeLine(conn, s.dispatchLine(scanner.Text()))
+	for {
+		if err := conn.SetReadDeadline(time.Now().Add(requestReadTimeout)); err != nil {
+			log.Printf("[mgmt] setting read deadline failed: %v", err)
+			return
+		}
+		if !scanner.Scan() {
+			break
+		}
+		resp := s.dispatchLine(scanner.Text())
+		if err := conn.SetWriteDeadline(time.Now().Add(requestWriteTimeout)); err != nil {
+			log.Printf("[mgmt] setting write deadline failed: %v", err)
+			return
+		}
+		if err := writeLine(conn, resp); err != nil {
+			log.Printf("[mgmt] write failed: %v", err)
+			return
+		}
 	}
-	// Scan also stops on oversized lines (>64KB) and I/O errors; log those
-	// so a dropped client is distinguishable from a clean close.
 	if err := scanner.Err(); err != nil {
 		log.Printf("[mgmt] connection ended with error: %v", err)
 	}
@@ -273,11 +313,14 @@ func errorResponse(msg string) Response {
 	return Response{Version: ProtocolVersion, OK: false, Error: msg}
 }
 
-func writeLine(conn net.Conn, resp Response) {
+func writeLine(conn net.Conn, resp Response) error {
 	encoded, err := json.Marshal(resp)
 	if err != nil {
 		log.Printf("[mgmt] error encoding response: %v", err)
-		return
+		return err
 	}
-	fmt.Fprintln(conn, string(encoded))
+	if _, err := fmt.Fprintln(conn, string(encoded)); err != nil {
+		return err
+	}
+	return nil
 }

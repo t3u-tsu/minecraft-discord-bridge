@@ -2,8 +2,10 @@
 package bot
 
 import (
+	"errors"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/bwmarrin/discordgo"
 
@@ -13,6 +15,10 @@ import (
 type Bot struct {
 	Engine       *engine.Engine
 	AdminGuildID string
+}
+
+func ptr[T any](v T) *T {
+	return &v
 }
 
 // RegisterCommands registers the global and admin-guild application
@@ -40,12 +46,15 @@ func (b *Bot) RegisterCommands(s *discordgo.Session) {
 			Description: "Show usage instructions for Minecraft Discord Bridge",
 		},
 		{
-			Name:        "join",
-			Description: "Join the Minecraft server and get the member role",
+			Name:         "join",
+			Description:  "Join the Minecraft server and get the member role",
+			DMPermission: ptr(false),
 		},
 		{
-			Name:        "bridge-link",
-			Description: "Link this Discord server to a Minecraft server",
+			Name:                     "bridge-link",
+			Description:              "Link this Discord server to a Minecraft server",
+			DefaultMemberPermissions: ptr(int64(discordgo.PermissionManageGuild)),
+			DMPermission:             ptr(false),
 			Options: []*discordgo.ApplicationCommandOption{
 				{
 					Type:        discordgo.ApplicationCommandOptionString,
@@ -68,14 +77,15 @@ func (b *Bot) RegisterCommands(s *discordgo.Session) {
 				{
 					Type:        discordgo.ApplicationCommandOptionBoolean,
 					Name:        "join",
-					Description: "Allow /join to grant the management role (default: yes)",
+					Description: "Allow /join to grant the management role (default: no)",
 					Required:    false,
 				},
 			},
 		},
 		{
-			Name:        "whitelist",
-			Description: "Manage Minecraft whitelist",
+			Name:         "whitelist",
+			Description:  "Manage Minecraft whitelist",
+			DMPermission: ptr(false),
 			Options: []*discordgo.ApplicationCommandOption{
 				{
 					Type:        discordgo.ApplicationCommandOptionSubCommand,
@@ -120,8 +130,10 @@ func (b *Bot) RegisterCommands(s *discordgo.Session) {
 
 	adminCommands := []*discordgo.ApplicationCommand{
 		{
-			Name:        "token",
-			Description: "Manage invitation tokens",
+			Name:                     "token",
+			Description:              "Manage invitation tokens",
+			DefaultMemberPermissions: ptr(int64(discordgo.PermissionAdministrator)),
+			DMPermission:             ptr(false),
 			Options: []*discordgo.ApplicationCommandOption{
 				{
 					Type:        discordgo.ApplicationCommandOptionSubCommand,
@@ -145,12 +157,14 @@ func (b *Bot) RegisterCommands(s *discordgo.Session) {
 							Name:        "max_uses",
 							Description: "How many guilds may use the token (0 = unlimited; default 1)",
 							Required:    false,
+							MinValue:    ptr(0.0),
 						},
 						{
 							Type:        discordgo.ApplicationCommandOptionInteger,
 							Name:        "ttl_days",
 							Description: "Days until the token expires (0 = never)",
 							Required:    false,
+							MinValue:    ptr(0.0),
 						},
 					},
 				},
@@ -175,8 +189,10 @@ func (b *Bot) RegisterCommands(s *discordgo.Session) {
 			},
 		},
 		{
-			Name:        "links",
-			Description: "Manage linked Discord servers",
+			Name:                     "links",
+			Description:              "Manage linked Discord servers",
+			DefaultMemberPermissions: ptr(int64(discordgo.PermissionAdministrator)),
+			DMPermission:             ptr(false),
 			Options: []*discordgo.ApplicationCommandOption{
 				{
 					Type:        discordgo.ApplicationCommandOptionSubCommand,
@@ -213,7 +229,7 @@ func (b *Bot) RegisterCommands(s *discordgo.Session) {
 // AddHandlers registers the interaction handler for all commands.
 func (b *Bot) AddHandlers(s *discordgo.Session) {
 	s.AddHandler(func(s *discordgo.Session, i *discordgo.InteractionCreate) {
-		if i.Type != discordgo.InteractionApplicationCommand {
+		if i == nil || i.Interaction == nil || i.Type != discordgo.InteractionApplicationCommand {
 			return
 		}
 
@@ -238,6 +254,9 @@ func (b *Bot) AddHandlers(s *discordgo.Session) {
 }
 
 func (b *Bot) handleHelp(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if i == nil || i.Interaction == nil {
+		return
+	}
 	embed := &discordgo.MessageEmbed{
 		Title:       "Minecraft Discord Bridge Help",
 		Description: "A multi-tenant Minecraft management tool for Discord.",
@@ -265,14 +284,38 @@ func (b *Bot) handleHelp(s *discordgo.Session, i *discordgo.InteractionCreate) {
 }
 
 func (b *Bot) handleJoin(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if i == nil || i.Interaction == nil || i.GuildID == "" || i.Member == nil || i.Member.User == nil || i.Member.User.ID == "" {
+		respondWithError(s, i, "Unable to determine your guild membership.")
+		return
+	}
+	if s == nil {
+		respondWithError(s, i, "Unable to verify your guild membership.")
+		return
+	}
+
 	link, err := b.Engine.GetLink(i.GuildID)
 	if err != nil || link.RoleID == "" {
 		respondWithError(s, i, "This server is not properly linked or no management role is configured.")
 		return
 	}
+	if link.RoleID == i.GuildID {
+		respondWithError(s, i, "The @everyone role cannot be used as the management role.")
+		return
+	}
 
 	if !link.JoinEnabled {
 		respondWithError(s, i, joinBlocked(link))
+		return
+	}
+
+	role, err := findGuildRole(s, i.GuildID, link.RoleID)
+	if err != nil {
+		log.Printf("[bot] failed to inspect role %s in guild %s: %v", link.RoleID, i.GuildID, err)
+		respondWithError(s, i, "Could not verify the management role permissions. Ask an admin to check the role.")
+		return
+	}
+	if roleHasDangerousPermissions(role.Permissions) {
+		respondWithError(s, i, "That role has dangerous permissions and cannot be granted via /join.")
 		return
 	}
 
@@ -282,24 +325,70 @@ func (b *Bot) handleJoin(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	}
 
 	if err := s.GuildMemberRoleAdd(i.GuildID, i.Member.User.ID, link.RoleID); err != nil {
-		respondWithError(s, i, fmt.Sprintf("Failed to assign role: %v", err))
+		log.Printf("[bot] failed to assign role %s to %s: %v", link.RoleID, i.Member.User.ID, err)
+		respondWithError(s, i, "Failed to assign role.")
 		return
 	}
 
 	respondWithSuccess(s, i, fmt.Sprintf("✅ Welcome! You have been granted the <@&%s> role.", link.RoleID))
 }
 
+func findGuildRole(s *discordgo.Session, guildID, roleID string) (*discordgo.Role, error) {
+	if s == nil {
+		return nil, errors.New("discord session unavailable")
+	}
+	if s.State != nil {
+		if role, err := s.State.Role(guildID, roleID); err == nil && role != nil {
+			return role, nil
+		}
+	}
+	roles, err := s.GuildRoles(guildID)
+	if err != nil {
+		return nil, err
+	}
+	for _, role := range roles {
+		if role != nil && role.ID == roleID {
+			return role, nil
+		}
+	}
+	return nil, errors.New("role not found")
+}
+
 func (b *Bot) handleLink(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	// Role/channel options always carry the raw snowflake ID in Value, while
-	// the resolved objects depend on gateway cache state — read the raw IDs.
+	if i == nil || i.Interaction == nil {
+		return
+	}
+	if !guildManagerAuthorized(i) {
+		respondWithError(s, i, "You need the Manage Server permission to use this command.")
+		return
+	}
+
 	token := optionValue(i, "token")
 	roleID := optionValue(i, "role")
 	channelID := optionValue(i, "channel")
-	joinEnabled := optionBool(i, "join", true)
+	joinEnabled := optionBool(i, "join", false)
+
+	if roleID == "" || roleID == i.GuildID {
+		respondWithError(s, i, "The @everyone role cannot be used as the management role.")
+		return
+	}
+
+	if joinEnabled {
+		role, err := findGuildRole(s, i.GuildID, roleID)
+		if err != nil {
+			log.Printf("[bot] failed to inspect role %s in guild %s: %v", roleID, i.GuildID, err)
+			respondWithError(s, i, "Could not verify the management role permissions. Try again or disable /join.")
+			return
+		}
+		if roleHasDangerousPermissions(role.Permissions) {
+			respondWithError(s, i, "That role has dangerous permissions and cannot be granted via /join.")
+			return
+		}
+	}
 
 	targetServer, err := b.Engine.LinkGuild(i.GuildID, token, roleID, channelID, joinEnabled)
 	if err != nil {
-		respondWithError(s, i, err.Error())
+		respondWithEngineError(s, i, "link guild", err)
 		return
 	}
 
@@ -314,6 +403,20 @@ func (b *Bot) handleLink(s *discordgo.Session, i *discordgo.InteractionCreate) {
 }
 
 func (b *Bot) handleWhitelist(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if i == nil || i.Interaction == nil {
+		return
+	}
+	if i.GuildID == "" {
+		respondWithError(s, i, "Unable to determine your guild.")
+		return
+	}
+	data := i.ApplicationCommandData()
+	if len(data.Options) == 0 || data.Options[0] == nil {
+		respondWithError(s, i, "Missing whitelist action.")
+		return
+	}
+	sub := data.Options[0]
+
 	link, err := b.Engine.GetLink(i.GuildID)
 	if err != nil {
 		respondWithError(s, i, "This Discord server is not linked to any Minecraft server. Use `/bridge-link` first.")
@@ -324,12 +427,13 @@ func (b *Bot) handleWhitelist(s *discordgo.Session, i *discordgo.InteractionCrea
 		respondWithError(s, i, msg)
 		return
 	}
-
-	sub := i.ApplicationCommandData().Options[0]
-	username := ""
-	if len(sub.Options) > 0 {
-		username = sub.Options[0].StringValue()
+	if sub.Name != "list" && sub.Name != "add" && sub.Name != "remove" {
+		respondWithError(s, i, "Unknown whitelist action.")
+		return
 	}
+
+	username := subOptionValue(sub, "username")
+	deferResponse(s, i)
 
 	var resp string
 	switch sub.Name {
@@ -341,20 +445,28 @@ func (b *Bot) handleWhitelist(s *discordgo.Session, i *discordgo.InteractionCrea
 		resp, err = b.Engine.WhitelistRemove(link.TargetServer, username)
 	}
 	if err != nil {
-		respondWithError(s, i, err.Error())
+		log.Printf("[bot] whitelist %s failed: %v", sub.Name, err)
+		editResponse(s, i, errorContent(publicErrorMessage(err)))
 		return
 	}
 
-	respondWithSuccess(s, i, fmt.Sprintf("🎮 **Minecraft Response:**\n```\n%s\n```", resp))
+	editResponse(s, i, fmt.Sprintf("🎮 **Minecraft Response:**\n```\n%s\n```", neutralizeTripleBackticks(resp)))
 }
 
 func (b *Bot) handleTokenCommands(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	if i.GuildID != b.AdminGuildID {
-		respondWithError(s, i, "This command can only be used in the admin server.")
+	if i == nil || i.Interaction == nil {
 		return
 	}
-
-	sub := i.ApplicationCommandData().Options[0]
+	if !adminAuthorized(i, b.AdminGuildID) {
+		respondWithError(s, i, "This command can only be used by an administrator in the admin server.")
+		return
+	}
+	data := i.ApplicationCommandData()
+	if len(data.Options) == 0 || data.Options[0] == nil {
+		respondWithError(s, i, "Missing token action.")
+		return
+	}
+	sub := data.Options[0]
 	log.Printf("[bot] handling '/token %s' command", sub.Name)
 
 	switch sub.Name {
@@ -363,53 +475,64 @@ func (b *Bot) handleTokenCommands(s *discordgo.Session, i *discordgo.Interaction
 		ttlDays := int(subOptionInt(sub, "ttl_days", 0))
 		token, err := b.Engine.CreateInvite(subOptionValue(sub, "server"), subOptionValue(sub, "name"), maxUses, ttlDays)
 		if err != nil {
-			respondWithError(s, i, err.Error())
+			respondWithEngineError(s, i, "create invite", err)
 			return
 		}
-		respondWithSuccess(s, i, "Token Created: "+token)
+		respondWithSuccessEphemeral(s, i, "Token Created: "+token)
 	case "list":
 		invites, err := b.Engine.ListInvites()
 		if err != nil {
-			respondWithError(s, i, err.Error())
+			respondWithEngineError(s, i, "list invites", err)
 			return
 		}
-		respondWithSuccess(s, i, formatInvites(invites))
+		respondWithSuccessEphemeral(s, i, formatInvites(invites))
 	case "revoke":
 		if err := b.Engine.RevokeInvite(subOptionValue(sub, "token")); err != nil {
-			respondWithError(s, i, err.Error())
+			respondWithEngineError(s, i, "revoke invite", err)
 			return
 		}
 		respondWithSuccess(s, i, "Token revoked.")
+	default:
+		respondWithError(s, i, "Unknown token action.")
 	}
 }
 
 func (b *Bot) handleLinksCommands(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	if i.GuildID != b.AdminGuildID {
-		respondWithError(s, i, "This command can only be used in the admin server.")
+	if i == nil || i.Interaction == nil {
 		return
 	}
-
-	sub := i.ApplicationCommandData().Options[0]
+	if !adminAuthorized(i, b.AdminGuildID) {
+		respondWithError(s, i, "This command can only be used by an administrator in the admin server.")
+		return
+	}
+	data := i.ApplicationCommandData()
+	if len(data.Options) == 0 || data.Options[0] == nil {
+		respondWithError(s, i, "Missing links action.")
+		return
+	}
+	sub := data.Options[0]
 
 	switch sub.Name {
 	case "list":
 		links, err := b.Engine.ListLinks()
 		if err != nil {
-			respondWithError(s, i, err.Error())
+			respondWithEngineError(s, i, "list links", err)
 			return
 		}
-		respondWithSuccess(s, i, formatLinks(links))
+		respondWithSuccessEphemeral(s, i, formatLinks(links))
 	case "unlink":
 		if err := b.Engine.UnlinkGuild(subOptionValue(sub, "guild_id")); err != nil {
-			respondWithError(s, i, err.Error())
+			respondWithEngineError(s, i, "unlink guild", err)
 			return
 		}
 		respondWithSuccess(s, i, "Guild unlinked.")
+	default:
+		respondWithError(s, i, "Unknown links action.")
 	}
 }
 
 func memberHasRole(i *discordgo.InteractionCreate, roleID string) bool {
-	if i.Member == nil {
+	if i == nil || i.Member == nil {
 		return false
 	}
 	for _, r := range i.Member.Roles {
@@ -421,8 +544,11 @@ func memberHasRole(i *discordgo.InteractionCreate, roleID string) bool {
 }
 
 func optionValue(i *discordgo.InteractionCreate, name string) string {
+	if i == nil {
+		return ""
+	}
 	for _, opt := range i.ApplicationCommandData().Options {
-		if opt.Name == name {
+		if opt != nil && opt.Name == name {
 			return opt.StringValue()
 		}
 	}
@@ -430,8 +556,11 @@ func optionValue(i *discordgo.InteractionCreate, name string) string {
 }
 
 func optionBool(i *discordgo.InteractionCreate, name string, fallback bool) bool {
+	if i == nil {
+		return fallback
+	}
 	for _, opt := range i.ApplicationCommandData().Options {
-		if opt.Name == name {
+		if opt != nil && opt.Name == name {
 			return opt.BoolValue()
 		}
 	}
@@ -439,8 +568,11 @@ func optionBool(i *discordgo.InteractionCreate, name string, fallback bool) bool
 }
 
 func subOptionValue(sub *discordgo.ApplicationCommandInteractionDataOption, name string) string {
+	if sub == nil {
+		return ""
+	}
 	for _, opt := range sub.Options {
-		if opt.Name == name {
+		if opt != nil && opt.Name == name {
 			return opt.StringValue()
 		}
 	}
@@ -448,8 +580,11 @@ func subOptionValue(sub *discordgo.ApplicationCommandInteractionDataOption, name
 }
 
 func subOptionBool(sub *discordgo.ApplicationCommandInteractionDataOption, name string, fallback bool) bool {
+	if sub == nil {
+		return fallback
+	}
 	for _, opt := range sub.Options {
-		if opt.Name == name {
+		if opt != nil && opt.Name == name {
 			return opt.BoolValue()
 		}
 	}
@@ -457,47 +592,122 @@ func subOptionBool(sub *discordgo.ApplicationCommandInteractionDataOption, name 
 }
 
 func subOptionInt(sub *discordgo.ApplicationCommandInteractionDataOption, name string, fallback int64) int64 {
+	if sub == nil {
+		return fallback
+	}
 	for _, opt := range sub.Options {
-		if opt.Name == name {
+		if opt != nil && opt.Name == name {
 			return opt.IntValue()
 		}
 	}
 	return fallback
 }
 
-func respondWithError(s *discordgo.Session, i *discordgo.InteractionCreate, msg string) {
-	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Content: fmt.Sprintf("❌ **Error:** %s", msg),
-			Flags:   discordgo.MessageFlagsEphemeral,
-		},
-	})
-	if err != nil {
-		log.Printf("[bot] error responding to interaction: %v", err)
+func publicErrorMessage(err error) string {
+	if err == nil {
+		return "An internal error occurred."
 	}
+	msg := err.Error()
+	for _, safe := range []string{
+		"invalid token",
+		"token has no uses left",
+		"token expired",
+		"player not in whitelist file",
+		"invalid Bedrock gamertag",
+		"invalid Minecraft username",
+		"username is required",
+		"this guild is not linked to any Minecraft server",
+		"invitation token not found",
+		"guild link not found",
+		"max_uses must not be negative",
+		"ttl_days must not be negative",
+	} {
+		if msg == safe {
+			return msg
+		}
+	}
+	if strings.HasPrefix(msg, "server '") && strings.HasSuffix(msg, "' not found") {
+		return msg
+	}
+	if strings.HasPrefix(msg, "UUID resolution failed") {
+		return "Could not resolve Minecraft username."
+	}
+	return "An internal error occurred."
+}
+
+func respondWithEngineError(s *discordgo.Session, i *discordgo.InteractionCreate, action string, err error) {
+	log.Printf("[bot] %s failed: %v", action, err)
+	respondWithError(s, i, publicErrorMessage(err))
+}
+
+func errorContent(msg string) string {
+	return truncateDiscordContent(fmt.Sprintf("❌ **Error:** %s", msg), maxDiscordMessageLength)
+}
+
+func respondWithError(s *discordgo.Session, i *discordgo.InteractionCreate, msg string) {
+	respond(s, i, &discordgo.InteractionResponseData{
+		Content:         errorContent(msg),
+		Flags:           discordgo.MessageFlagsEphemeral,
+		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}},
+	})
 }
 
 func respondWithSuccess(s *discordgo.Session, i *discordgo.InteractionCreate, msg string) {
+	respond(s, i, &discordgo.InteractionResponseData{
+		Content:         truncateDiscordContent(msg, maxDiscordMessageLength),
+		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}},
+	})
+}
+
+func respondWithSuccessEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate, msg string) {
+	respond(s, i, &discordgo.InteractionResponseData{
+		Content:         truncateDiscordContent(msg, maxDiscordMessageLength),
+		Flags:           discordgo.MessageFlagsEphemeral,
+		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}},
+	})
+}
+
+func respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, embed *discordgo.MessageEmbed) {
+	respond(s, i, &discordgo.InteractionResponseData{
+		Embeds:          []*discordgo.MessageEmbed{embed},
+		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}},
+	})
+}
+
+func respond(s *discordgo.Session, i *discordgo.InteractionCreate, data *discordgo.InteractionResponseData) {
+	if s == nil || i == nil || i.Interaction == nil {
+		return
+	}
 	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Content: msg,
-		},
+		Data: data,
 	})
 	if err != nil {
 		log.Printf("[bot] error responding to interaction: %v", err)
 	}
 }
 
-func respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, embed *discordgo.MessageEmbed) {
+func deferResponse(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if s == nil || i == nil || i.Interaction == nil {
+		return
+	}
 	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Embeds: []*discordgo.MessageEmbed{embed},
-		},
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
 	})
 	if err != nil {
-		log.Printf("[bot] error responding to interaction: %v", err)
+		log.Printf("[bot] error deferring interaction: %v", err)
+	}
+}
+
+func editResponse(s *discordgo.Session, i *discordgo.InteractionCreate, content string) {
+	if s == nil || i == nil || i.Interaction == nil {
+		return
+	}
+	_, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{
+		Content:         ptr(truncateDiscordContent(content, maxDiscordMessageLength)),
+		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}},
+	})
+	if err != nil {
+		log.Printf("[bot] error editing interaction response: %v", err)
 	}
 }
