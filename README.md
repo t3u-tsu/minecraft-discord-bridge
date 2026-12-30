@@ -9,7 +9,7 @@ See `config.toml.sample`. Required per server: RCON `network`/`address`/`passwor
 ## Usage
 
 - `/token create <srv> <name> [max_uses] [ttl_days]` — admin guild only. Opaque 128-bit token, **single-use and non-expiring by default**; `max_uses 0` = unlimited, `ttl_days` = expiry.
-- `/bridge-link <token> <role> [channel] [join]` — consume a token to link a guild; `join` (default on) gates `/join`.
+- `/bridge-link <token> <role> [channel] [join]` — consume a token to link a guild; `join` (default off) gates `/join`.
 - `/whitelist <add|remove|list> <username> [bedrock]` — needs the management role, usable only in the linked channel if set. Java players are validated via Mojang and added by UUID; Bedrock players by prefixed gamertag. Removal edits `whitelist.json` (works for renamed/Bedrock players) and reloads.
 - `/token list` / `/token revoke` / `/links list` / `/links unlink` — admin guild only.
 

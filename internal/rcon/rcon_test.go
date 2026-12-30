@@ -192,3 +192,49 @@ func writeResponseFragments(conn net.Conn, id int32, payload string) {
 		payload = payload[len(chunk):]
 	}
 }
+
+func TestDialAuthRejectsMismatchedResponseID(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, reqID, _, err := readPacket(conn)
+		if err != nil {
+			return
+		}
+		writePacket(conn, reqID+5, packetAuth, "")
+	}()
+
+	if _, err := Dial("tcp", l.Addr().String(), "pw"); err == nil || !strings.Contains(err.Error(), "unexpected response id") {
+		t.Fatalf("auth error = %v", err)
+	}
+}
+
+func TestWritePacketRejectsNULAndOversizedPayloads(t *testing.T) {
+	c := &Client{}
+	if err := c.writePacket(1, packetCommand, "bad\x00command"); err == nil || !strings.Contains(err.Error(), "NUL") {
+		t.Errorf("NUL payload err = %v", err)
+	}
+	if err := c.writePacket(1, packetCommand, strings.Repeat("a", 1447)); err == nil || !strings.Contains(err.Error(), "maximum packet size") {
+		t.Errorf("oversized payload err = %v", err)
+	}
+}
+
+func TestExecuteAcceptsMaximumPayload(t *testing.T) {
+	addr := fakeServer(t, true, func(string) string { return "ok" })
+	client, err := Dial("tcp", addr, "pw")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	if _, err := client.Execute(strings.Repeat("a", 1446)); err != nil {
+		t.Fatalf("max payload Execute: %v", err)
+	}
+}

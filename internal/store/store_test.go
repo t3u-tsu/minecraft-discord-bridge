@@ -2,7 +2,12 @@ package store
 
 import (
 	"database/sql"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,5 +194,128 @@ func TestRevokeInvitation(t *testing.T) {
 	}
 	if err := st.RevokeInvitation("tok"); err == nil || err.Error() != "invitation token not found" {
 		t.Errorf("double revoke err = %v", err)
+	}
+}
+
+func TestOpenConfiguresWALBusyTimeoutAndPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secure.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	var journalMode string
+	if err := st.db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatal(err)
+	}
+	if journalMode != "wal" {
+		t.Errorf("journal_mode = %q, want wal", journalMode)
+	}
+
+	var busyTimeout int
+	if err := st.db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatal(err)
+	}
+	if busyTimeout != 5000 {
+		t.Errorf("busy_timeout = %d, want 5000", busyTimeout)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("database mode = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestOpenTightensLegacyDatabasePermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	raw, err := openRaw(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("CREATE TABLE INV_TMP (x TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("DROP TABLE INV_TMP"); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("legacy database mode = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestConsumeAndLinkConcurrentSingleUseToken(t *testing.T) {
+	st := testStore(t)
+	if err := st.CreateInvitation("single", "srv", "A", 1, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	const attempts = 20
+	var successes atomic.Int32
+	var wg sync.WaitGroup
+	for i := range attempts {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			guildID := fmt.Sprintf("g%d", i)
+			if _, err := st.ConsumeAndLink(guildID, "single", "r", "", true); err == nil {
+				successes.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if successes.Load() != 1 {
+		t.Errorf("successful consumes = %d, want 1", successes.Load())
+	}
+	invites, err := st.ListInvitations()
+	if err != nil || len(invites) != 1 {
+		t.Fatalf("ListInvitations: %v %v", invites, err)
+	}
+	if invites[0].Uses != 1 {
+		t.Errorf("uses = %d, want 1", invites[0].Uses)
+	}
+}
+
+func TestOpenSecuresWALSidecars(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secure.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.CreateInvitation("tok", "srv", "A", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		info, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) && p != path {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("%s mode = %o, want 600", filepath.Base(p), info.Mode().Perm())
+		}
 	}
 }

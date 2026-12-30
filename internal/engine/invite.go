@@ -3,6 +3,7 @@ package engine
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -41,6 +42,12 @@ func generateToken() (string, error) {
 // ttlDays 0 means no expiry. The command front-ends default both to the
 // safe choice (1 use) when omitted.
 func (e *Engine) CreateInvite(server, name string, maxUses, ttlDays int) (string, error) {
+	if maxUses < 0 {
+		return "", errors.New("max_uses must not be negative")
+	}
+	if ttlDays < 0 {
+		return "", errors.New("ttl_days must not be negative")
+	}
 	if _, err := e.server(server); err != nil {
 		return "", err
 	}

@@ -78,6 +78,9 @@ func (c *Client) authenticate(password string) error {
 	if resID == -1 {
 		return errors.New("authentication failed (invalid password)")
 	}
+	if resID != reqID {
+		return fmt.Errorf("auth: unexpected response id %d (want %d)", resID, reqID)
+	}
 
 	return nil
 }
@@ -128,11 +131,17 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) writePacket(id, packetType int32, payload string) error {
+	payloadBytes := []byte(payload)
+	if len(payloadBytes) > 1446 {
+		return errors.New("payload exceeds maximum packet size")
+	}
+	if bytes.IndexByte(payloadBytes, 0) != -1 {
+		return errors.New("payload contains NUL byte")
+	}
 	if err := c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return err
 	}
 
-	payloadBytes := []byte(payload)
 	var buf bytes.Buffer
 	for _, v := range []int32{int32(len(payloadBytes) + 10), id, packetType} {
 		if err := binary.Write(&buf, binary.LittleEndian, v); err != nil {

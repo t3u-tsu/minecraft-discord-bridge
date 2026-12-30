@@ -196,3 +196,73 @@ func TestConcurrentClients(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveStaleSocket(t *testing.T) {
+	dir := t.TempDir()
+
+	missing := filepath.Join(dir, "missing.sock")
+	if err := removeStaleSocket(missing); err != nil {
+		t.Errorf("missing path: %v", err)
+	}
+
+	regular := filepath.Join(dir, "regular")
+	if err := os.WriteFile(regular, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeStaleSocket(regular); err == nil {
+		t.Error("regular file should not be removed")
+	}
+	if _, err := os.Lstat(regular); err != nil {
+		t.Errorf("regular file was removed: %v", err)
+	}
+
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeStaleSocket(subdir); err == nil {
+		t.Error("directory should not be removed")
+	}
+	if _, err := os.Lstat(subdir); err != nil {
+		t.Errorf("directory was removed: %v", err)
+	}
+
+	socketPath := filepath.Join(dir, "stale.sock")
+	addr := &net.UnixAddr{Name: socketPath, Net: "unix"}
+	l, err := net.ListenUnix("unix", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.SetUnlinkOnClose(false)
+	l.Close()
+	if err := removeStaleSocket(socketPath); err != nil {
+		t.Errorf("stale socket: %v", err)
+	}
+	if _, err := os.Lstat(socketPath); !os.IsNotExist(err) {
+		t.Errorf("stale socket still exists: %v", err)
+	}
+}
+
+func TestProtocolRejectsNegativeInviteLimits(t *testing.T) {
+	conn := dialTestSocket(t, startTestServer(t))
+	for _, line := range []string{
+		`{"v":1,"op":"invite.create","server":"srv","name":"Bad","max_uses":-1}`,
+		`{"v":1,"op":"invite.create","server":"srv","name":"Bad","ttl_days":-5}`,
+	} {
+		if _, err := conn.Write([]byte(line + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 1<<16)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(buf[:n], &resp); err != nil {
+			t.Fatalf("malformed response %q: %v", buf[:n], err)
+		}
+		if resp["ok"] != false {
+			t.Errorf("negative limit response = %v", resp)
+		}
+	}
+}

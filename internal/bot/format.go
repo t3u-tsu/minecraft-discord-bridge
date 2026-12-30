@@ -8,7 +8,7 @@ import (
 	"github.com/t3u-tsu/minecraft-discord-bridge/internal/engine"
 )
 
-// Discord-facing plain-text listings of the engine's domain rows.
+const maxDiscordMessageLength = 2000
 
 func formatInvites(invites []engine.Invitation) string {
 	if len(invites) == 0 {
@@ -43,4 +43,25 @@ func formatLinks(links []engine.Link) string {
 			l.GuildID, l.TargetServer, l.RoleID, l.ChannelID, join)
 	}
 	return sb.String()
+}
+
+func neutralizeTripleBackticks(s string) string {
+	for strings.Contains(s, "```") {
+		s = strings.ReplaceAll(s, "```", "`\u200b``")
+	}
+	return s
+}
+
+func truncateDiscordContent(content string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(content)
+	if len(runes) <= max {
+		return content
+	}
+	if max <= 1 {
+		return string(runes[:max])
+	}
+	return string(runes[:max-1]) + "…"
 }

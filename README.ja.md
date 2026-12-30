@@ -9,7 +9,7 @@ Discord サーバーとマイクラ鯖を紐付けるツール。ギルド管理
 ## 使い方
 
 - `/token create <srv> <name> [max_uses] [ttl_days]` — 管理ギルド限定。不透明な 128bit トークンで、**既定は 1 回のみ・無期限**。`max_uses 0` = 無制限、`ttl_days` = 有効期限。
-- `/bridge-link <token> <role> [channel] [join]` — トークンを消費してギルドをリンク。`join`（既定 ON）は `/join` の可否。
+- `/bridge-link <token> <role> [channel] [join]` — トークンを消費してギルドをリンク。`join`（既定 OFF）は `/join` の可否。
 - `/whitelist <add|remove|list> <username> [bedrock]` — 管理ロール必須、チャンネル制限設定時はそのチャンネルのみ。Java 版は Mojang 検証の上 UUID で追加、Bedrock はプレフィックスつきゲーマータグで追加。削除は `whitelist.json` 直接編集（改名済み・Bedrock 対応）＋リロード。
 - `/token list` / `/token revoke` / `/links list` / `/links unlink` — 管理ギルド限定。
 
